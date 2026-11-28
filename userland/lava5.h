@@ -139,6 +139,11 @@ enum lav5_fmt {
 	LAV5_FMT_RG32F      = 11,
 	LAV5_FMT_BGR5A1     = 12,
 	LAV5_FMT_B5G6R5     = 13,
+	LAV5_FMT_R32_UINT   = 14,
+	LAV5_FMT_RG16_UNORM = 15,
+	LAV5_FMT_RG16F      = 16,
+	LAV5_FMT_RGB10A2    = 17,
+	LAV5_FMT_BGR10A2    = 18,
 };
 
 /* a texture bound for the fragment stage: linear 2D */
@@ -200,6 +205,8 @@ struct lav5_render {
 #define LAV5_BATCH_NO_PROLOGUE  1u              /* skip restore/zs/msaa (already emitted by earlier draw in same stream) */
 #define LAV5_BATCH_NO_EPILOGUE  2u              /* skip end-of-draw cache flush (batch flusher emits it once) */
 #define LAV5_BATCH_FB_BARRIER   4u              /* emit in-stream CCU flush + UCHE invalidate before this draw */
+#define LAV5_BATCH_SAME_RT      8u              /* skip window scissor / resolve / MRT loop (same single RT as prior draw) */
+#define LAV5_BATCH_SAME_PROG    16u             /* skip HLSQ/SP/VPC program regs + shader loads (same VS+FS+RT as prior draw) */
 
 /* the stream of one draw into one colour target, in sysmem (bypass) mode; 0 with *why when refused */
 /* why one stage cannot be drawn with, or NULL (checked again by lav5_build_render) */

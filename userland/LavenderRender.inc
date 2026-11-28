@@ -28,16 +28,22 @@ msgAt(id o, const char * sel, uint64_t i)
 
 #define PF_A8         1
 #define PF_R8         10
+#define PF_R16_UNORM  20
 #define PF_R16        23
 #define PF_R16F       25
 #define PF_RG8        30
 #define PF_B5G6R5     40
 #define PF_BGR5A1     43
+#define PF_R32_UINT   53
 #define PF_R32F       55
+#define PF_RG16_UNORM 60
+#define PF_RG16F      65
 #define PF_RGBA8      70
 #define PF_RGBA8_SRGB 71
 #define PF_BGRA8      80
 #define PF_BGRA8_SRGB 81
+#define PF_RGB10A2    90
+#define PF_BGR10A2    94
 #define PF_RG32F      105
 #define PF_RGBA16F    115
 
@@ -47,16 +53,22 @@ lavFmtFromMetal(uint32_t mtlFmt, uint32_t * bpp)
 	switch (mtlFmt) {
 	case PF_A8:         if (bpp) *bpp = 1; return LAV5_FMT_A8;
 	case PF_R8:         if (bpp) *bpp = 1; return LAV5_FMT_R8;
+	case PF_R16_UNORM:  if (bpp) *bpp = 2; return LAV5_FMT_R16;
 	case PF_R16:        if (bpp) *bpp = 2; return LAV5_FMT_R16;
 	case PF_R16F:       if (bpp) *bpp = 2; return LAV5_FMT_R16F;
 	case PF_RG8:        if (bpp) *bpp = 2; return LAV5_FMT_RG8;
 	case PF_B5G6R5:     if (bpp) *bpp = 2; return LAV5_FMT_B5G6R5;
 	case PF_BGR5A1:     if (bpp) *bpp = 2; return LAV5_FMT_BGR5A1;
+	case PF_R32_UINT:   if (bpp) *bpp = 4; return LAV5_FMT_R32_UINT;
 	case PF_R32F:       if (bpp) *bpp = 4; return LAV5_FMT_R32F;
+	case PF_RG16_UNORM: if (bpp) *bpp = 4; return LAV5_FMT_RG16_UNORM;
+	case PF_RG16F:      if (bpp) *bpp = 4; return LAV5_FMT_RG16F;
 	case PF_RGBA8:      if (bpp) *bpp = 4; return LAV5_FMT_RGBA8;
 	case PF_RGBA8_SRGB: if (bpp) *bpp = 4; return LAV5_FMT_RGBA8_SRGB;
 	case PF_BGRA8:      if (bpp) *bpp = 4; return LAV5_FMT_BGRA8;
 	case PF_BGRA8_SRGB: if (bpp) *bpp = 4; return LAV5_FMT_BGRA8_SRGB;
+	case PF_RGB10A2:    if (bpp) *bpp = 4; return LAV5_FMT_RGB10A2;
+	case PF_BGR10A2:    if (bpp) *bpp = 4; return LAV5_FMT_BGR10A2;
 	case PF_RG32F:      if (bpp) *bpp = 8; return LAV5_FMT_RG32F;
 	case PF_RGBA16F:    if (bpp) *bpp = 8; return LAV5_FMT_RGBA16F;
 	default:            if (bpp) *bpp = 0; return 0xffu;
@@ -66,6 +78,7 @@ lavFmtFromMetal(uint32_t mtlFmt, uint32_t * bpp)
 struct texstate {
 	IOSurfaceRef surface;                   /* retained: the texture is backed by an IOSurface; sync on read/present */
 	id backingBuffer;                       /* retained: buffer-backed linear texture (newTextureWithDescriptor:offset:bytesPerRow:) */
+	id parentTex;                           /* retained: parent texture when created via newTextureViewWithPixelFormat: */
 	uint64_t backingOffset, backingPitch;
 	BOOL backingAlias;
 	BOOL zeroCopy;                          /* YES: GPU renders directly to contiguous scanout IOSurface (no surfaceCopy) */
@@ -252,6 +265,10 @@ surfaceCopy(struct texstate * t, BOOL toSurface)
 static void
 surfacePullIfDirty(struct texstate * t)
 {
+	if (t->parentTex != nil) {
+		surfacePullIfDirty(STATE(t->parentTex, struct texstate));
+		return;
+	}
 	if (t->backingBuffer != nil && !t->backingAlias) {
 		struct bufstate * bs = STATE(t->backingBuffer, struct bufstate);
 		size_t row = (size_t)t->width * t->bpp;
@@ -367,8 +384,9 @@ deviceNewTextureSurface(id self, SEL cmd, id desc, IOSurfaceRef surface, uint64_
 		return nil;
 	}
 	sfmt = IOSurfaceGetPixelFormat(surface);
-	if (sfmt != 'BGRA' && sfmt != 'RGBA' && sfmt != 'L008' && sfmt != 'LA08' && sfmt != 'RGhA') {
-		lavlog("newTexture from an IOSurface: pixel format %#x: only BGRA/RGBA/L008/LA08/RGhA served", sfmt);
+	if (sfmt != 'BGRA' && sfmt != 'RGBA' && sfmt != 'L008' && sfmt != 'LA08' && sfmt != 'RGhA' &&
+	    sfmt != 'w30r' && sfmt != 'L10r' && sfmt != 'R10B' && sfmt != '2C08') {
+		lavlog("newTexture from an IOSurface: pixel format %#x: unsupported fourcc", sfmt);
 		return nil;
 	}
 	w = msgU(desc, "width");
@@ -538,12 +556,68 @@ texDealloc(id self, __unused SEL _cmd)
 		lavBufFree(&st->b);
 		pthread_mutex_unlock(&gGPULock);
 	}
+	[st->parentTex release];
 	[st->backingBuffer release];
 	if (st->surface != NULL) {
 		CFRelease(st->surface);
 	}
 	[st->label release];
 	((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, sel_registerName("dealloc"));
+}
+
+static id
+texNewView(id self, __unused SEL _cmd, uint64_t fmt)
+{
+	struct texstate * src = STATE(self, struct texstate);
+	struct texstate * dst;
+	uint32_t bpp = 0;
+	id o;
+
+	if (lavFmtFromMetal((uint32_t)fmt, &bpp) == 0xffu || bpp != src->bpp) {
+		lavlog("newTextureViewWithPixelFormat:%llu refused (src fmt %u bpp %u)",
+		    (unsigned long long)fmt, src->format, src->bpp);
+		return nil;
+	}
+	o = makeObject(gTextureClass, sizeof(struct texstate));
+	if (o == nil) {
+		return nil;
+	}
+	dst = STATE(o, struct texstate);
+	memset(dst, 0, sizeof(*dst));
+	dst->parentTex = [self retain];
+	if (src->surface != NULL) {
+		dst->surface = (IOSurfaceRef)CFRetain(src->surface);
+	}
+	dst->backingAlias = YES;
+	dst->zeroCopy = src->zeroCopy;
+	dst->surfaceId = src->surfaceId;
+	dst->b = src->b;
+	dst->b.handle = 0;
+	dst->width = src->width;
+	dst->height = src->height;
+	dst->format = (uint32_t)fmt;
+	dst->pitch = src->pitch;
+	dst->mips = src->mips;
+	dst->bpp = bpp;
+	dst->texType = src->texType;
+	dst->lastSeed = src->lastSeed;
+	dst->seedValid = src->seedValid;
+	dst->usage = src->usage;
+	dst->storage = src->storage;
+	return o;
+}
+
+static id
+texNewViewRange(id self, SEL cmd, uint64_t fmt, uint64_t texType, NSRange levels, NSRange slices)
+{
+	if ((texType != 2 && texType != 0) || levels.location != 0 || slices.location != 0) {
+		lavlog("newTextureView fmt %llu type %llu levels %lu..%lu slices %lu..%lu refused",
+		    (unsigned long long)fmt, (unsigned long long)texType,
+		    (unsigned long)levels.location, (unsigned long)levels.length,
+		    (unsigned long)slices.location, (unsigned long)slices.length);
+		return nil;
+	}
+	return texNewView(self, cmd, fmt);
 }
 
 static IOSurfaceRef texIOSurface(id self, __unused SEL _cmd) { return STATE(self, struct texstate)->surface; }
@@ -1674,7 +1748,7 @@ runClear(struct op * op)
 
 		if (t->format == PF_RG8) {
 			px = (uint16_t)(r | (g << 8));
-		} else if (t->format == PF_R16) {
+		} else if (t->format == PF_R16 || t->format == PF_R16_UNORM) {
 			double v = op->clear[0];
 			px = (uint16_t)(v <= 0 ? 0 : v >= 1 ? 65535 : (uint32_t)(v * 65535.0 + 0.5));
 		} else if (t->format == PF_R16F) {
@@ -1698,6 +1772,22 @@ runClear(struct op * op)
 		if (t->format == PF_R32F) {
 			float f = (float)op->clear[0];
 			memcpy(&px, &f, 4);
+		} else if (t->format == PF_R32_UINT) {
+			px = (uint32_t)op->clear[0];
+		} else if (t->format == PF_RG16_UNORM) {
+			double v0 = op->clear[0], v1 = op->clear[1];
+			uint16_t u0 = (uint16_t)(v0 <= 0 ? 0 : v0 >= 1 ? 65535 : (uint32_t)(v0 * 65535.0 + 0.5));
+			uint16_t u1 = (uint16_t)(v1 <= 0 ? 0 : v1 >= 1 ? 65535 : (uint32_t)(v1 * 65535.0 + 0.5));
+			px = (uint32_t)u0 | ((uint32_t)u1 << 16);
+		} else if (t->format == PF_RG16F) {
+			px = (uint32_t)f32ToF16((float)op->clear[0]) | ((uint32_t)f32ToF16((float)op->clear[1]) << 16);
+		} else if (t->format == PF_RGB10A2 || t->format == PF_BGR10A2) {
+			uint32_t c0 = (uint32_t)(op->clear[0] <= 0 ? 0 : op->clear[0] >= 1 ? 1023 : (uint32_t)(op->clear[0] * 1023.0 + 0.5));
+			uint32_t c1 = (uint32_t)(op->clear[1] <= 0 ? 0 : op->clear[1] >= 1 ? 1023 : (uint32_t)(op->clear[1] * 1023.0 + 0.5));
+			uint32_t c2 = (uint32_t)(op->clear[2] <= 0 ? 0 : op->clear[2] >= 1 ? 1023 : (uint32_t)(op->clear[2] * 1023.0 + 0.5));
+			uint32_t ca = (uint32_t)(op->clear[3] <= 0 ? 0 : op->clear[3] >= 1 ? 3 : (uint32_t)(op->clear[3] * 3.0 + 0.5));
+			px = (t->format == PF_BGR10A2) ?
+			    (c2 | (c1 << 10) | (c0 << 20) | (ca << 30)) : (c0 | (c1 << 10) | (c2 << 20) | (ca << 30));
 		} else {
 			px = (t->format == PF_BGRA8 || t->format == PF_BGRA8_SRGB) ?
 			    (b | g << 8 | r << 16 | a << 24) : (r | g << 8 | b << 16 | a << 24);
@@ -2055,6 +2145,9 @@ struct draw_batch {
 	uint32_t total_submits;
 	uint64_t written_rt[DRAW_BATCH_MAX_RT];
 	uint32_t nwritten;
+	uint64_t last_rt_gpu;
+	uint32_t last_rt_w, last_rt_h, last_rt_pitch, last_rt_fmt, last_nrt;
+	uint64_t last_vs_code, last_fs_code;
 	struct lav5_render r;
 };
 
@@ -2067,6 +2160,10 @@ drawBatchReset(struct draw_batch * b)
 	b->boff = 0;
 	b->draws = 0;
 	b->nwritten = 0;
+	b->last_rt_gpu = 0;
+	b->last_nrt = 0;
+	b->last_vs_code = 0;
+	b->last_fs_code = 0;
 }
 
 static void
@@ -2093,7 +2190,7 @@ drawBatchFlushImpl(struct draw_batch * b)
 	if (b->len == 0) {
 		return YES;
 	}
-	ep = lav5_emit_render_epilogue(b->words + b->len, STREAM_WORDS - b->len, gStream.gpu + SCRATCH_OFFSET + 64);
+	ep = lav5_emit_render_epilogue(b->words + b->len, gMaxSubmitWords - b->len, gStream.gpu + SCRATCH_OFFSET + 64);
 	if (ep == 0) {
 		lavlog("draw batch epilogue overflow (len %zu)", b->len);
 		drawBatchReset(b);
@@ -2159,7 +2256,7 @@ drawBatchAdd(struct op * op)
 		return NO;
 	}
 	/* Flush first if gBytes scratch is running low or PM4 batch buffer is nearly full. */
-	if (b->len > 0 && (b->boff + 8192u > gBytes.len || b->len + 400u + DRAW_BATCH_RESERVE_EPILOGUE > STREAM_WORDS)) {
+	if (b->len > 0 && (b->boff + 8192u > gBytes.len || b->len + 400u + DRAW_BATCH_RESERVE_EPILOGUE > gMaxSubmitWords)) {
 		if (!drawBatchFlushImpl(b)) {
 			return NO;
 		}
@@ -2310,9 +2407,19 @@ retry:;
 	}
 	r->flush_gpu = gStream.gpu + SCRATCH_OFFSET + 64;
 	r->hole_gpu = gStream.gpu + 0x9000u;
-	r->batch_flags = LAV5_BATCH_NO_EPILOGUE | (b->len > 0 ? LAV5_BATCH_NO_PROLOGUE : 0u) |
-	    (need_barrier ? LAV5_BATCH_FB_BARRIER : 0u);
-	n = lav5_build_render(b->words + b->len, STREAM_WORDS - b->len - DRAW_BATCH_RESERVE_EPILOGUE, r, &why);
+	{
+		BOOL same_rt = (b->len > 0 && !need_barrier && r->nrt == 1 && b->last_nrt == 1 &&
+		    r->rt_gpu == b->last_rt_gpu && r->rt_width == b->last_rt_w &&
+		    r->rt_height == b->last_rt_h && r->rt_pitch == b->last_rt_pitch &&
+		    r->rt_format == b->last_rt_fmt);
+		BOOL same_prog = (same_rt && r->vs_code == b->last_vs_code && r->fs_code == b->last_fs_code);
+
+		r->batch_flags = LAV5_BATCH_NO_EPILOGUE | (b->len > 0 ? LAV5_BATCH_NO_PROLOGUE : 0u) |
+		    (need_barrier ? LAV5_BATCH_FB_BARRIER : 0u) |
+		    (same_rt ? LAV5_BATCH_SAME_RT : 0u) |
+		    (same_prog ? LAV5_BATCH_SAME_PROG : 0u);
+	}
+	n = lav5_build_render(b->words + b->len, gMaxSubmitWords - b->len - DRAW_BATCH_RESERVE_EPILOGUE, r, &why);
 	if (n == 0) {
 		if (b->len > 0) {
 			b->boff = saved_boff;
@@ -2327,6 +2434,14 @@ retry:;
 	b->len += n;
 	b->draws++;
 	b->total_draws++;
+	b->last_rt_gpu = r->rt_gpu;
+	b->last_rt_w = r->rt_width;
+	b->last_rt_h = r->rt_height;
+	b->last_rt_pitch = r->rt_pitch;
+	b->last_rt_fmt = r->rt_format;
+	b->last_nrt = r->nrt;
+	b->last_vs_code = r->vs_code;
+	b->last_fs_code = r->fs_code;
 	for (uint32_t i = 0; i < r->nrt; i++) {
 		if (r->rt[i].valid) {
 			drawBatchMarkRT(b, r->rt[i].gpu);

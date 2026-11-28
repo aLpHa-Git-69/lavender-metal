@@ -36,6 +36,9 @@ registerRenderClasses(Class device)
 		    "v@:{_MTLRegion={_MTLOrigin=QQQ}{_MTLSize=QQQ}}Qr^vQ");
 		ADD(gTextureClass, "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:", texReplaceSlice,
 		    "v@:{_MTLRegion={_MTLOrigin=QQQ}{_MTLSize=QQQ}}QQr^vQQ");
+		ADD(gTextureClass, "newTextureViewWithPixelFormat:", texNewView, "@@:Q");
+		ADD(gTextureClass, "newTextureViewWithPixelFormat:textureType:levels:slices:", texNewViewRange,
+		    "@@:QQ{_NSRange=QQ}{_NSRange=QQ}");
 		objc_registerClassPair(gTextureClass);
 		ADD(device, "newTextureWithDescriptor:", deviceNewTexture, "@@:@");
 		ADD(device, "newTextureWithDescriptor:iosurface:plane:", deviceNewTextureSurface, "@@:@^{__IOSurface=}Q");

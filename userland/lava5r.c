@@ -475,12 +475,14 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 		out(s, 0); out(s, 0); out(s, 0); out(s, 0); out(s, 0x12);
 		wfi(s);
 	}
-	pkt4(s, REG_A5XX_GRAS_SC_WINDOW_SCISSOR_TL, 2);
-	out(s, A5XX_GRAS_SC_WINDOW_SCISSOR_TL_X(0) | A5XX_GRAS_SC_WINDOW_SCISSOR_TL_Y(0));
-	out(s, A5XX_GRAS_SC_WINDOW_SCISSOR_BR_X(r->rt_width - 1) | A5XX_GRAS_SC_WINDOW_SCISSOR_BR_Y(r->rt_height - 1));
-	pkt4(s, REG_A5XX_RB_RESOLVE_CNTL_1, 2);
-	out(s, A5XX_RB_RESOLVE_CNTL_1_X(0) | A5XX_RB_RESOLVE_CNTL_1_Y(0));
-	out(s, A5XX_RB_RESOLVE_CNTL_2_X(r->rt_width - 1) | A5XX_RB_RESOLVE_CNTL_2_Y(r->rt_height - 1));
+	if (!(r->batch_flags & LAV5_BATCH_SAME_RT)) {
+		pkt4(s, REG_A5XX_GRAS_SC_WINDOW_SCISSOR_TL, 2);
+		out(s, A5XX_GRAS_SC_WINDOW_SCISSOR_TL_X(0) | A5XX_GRAS_SC_WINDOW_SCISSOR_TL_Y(0));
+		out(s, A5XX_GRAS_SC_WINDOW_SCISSOR_BR_X(r->rt_width - 1) | A5XX_GRAS_SC_WINDOW_SCISSOR_BR_Y(r->rt_height - 1));
+		pkt4(s, REG_A5XX_RB_RESOLVE_CNTL_1, 2);
+		out(s, A5XX_RB_RESOLVE_CNTL_1_X(0) | A5XX_RB_RESOLVE_CNTL_1_Y(0));
+		out(s, A5XX_RB_RESOLVE_CNTL_2_X(r->rt_width - 1) | A5XX_RB_RESOLVE_CNTL_2_Y(r->rt_height - 1));
+	}
 	if (!(r->batch_flags & LAV5_BATCH_NO_PROLOGUE)) {
 		set(s, REG_A5XX_RB_WINDOW_OFFSET, A5XX_RB_WINDOW_OFFSET_X(0) | A5XX_RB_WINDOW_OFFSET_Y(0));
 		set(s, REG_A5XX_VPC_SO_OVERRIDE, 0);
@@ -497,7 +499,8 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 	}
 
 	/* emit_mrt: the colour targets of the pass, the others empty (never write gpu=0 on MRT holes!) */
-	uint32_t rt_valid_mask = 0;
+	uint32_t rt_valid_mask = (r->batch_flags & LAV5_BATCH_SAME_RT) ? 1u : 0u;
+	if (!(r->batch_flags & LAV5_BATCH_SAME_RT)) {
 	for (i = 0; i < A5XX_MAX_RENDER_TARGETS; i++) {
 		uint32_t rt_fmt = 0;
 		uint32_t rt_srgb_rb = 0, rt_srgb_sp = 0;
@@ -542,6 +545,16 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 				rt_fmt = RB5_R5G5B5A1_UNORM; sw = WXYZ; break;
 			case LAV5_FMT_B5G6R5:
 				rt_fmt = RB5_R5G6B5_UNORM; sw = WXYZ; break;
+			case LAV5_FMT_R32_UINT:
+				rt_fmt = RB5_R32_UINT; sw = WZYX; break;
+			case LAV5_FMT_RG16_UNORM:
+				rt_fmt = RB5_R16G16_UNORM; sw = WZYX; break;
+			case LAV5_FMT_RG16F:
+				rt_fmt = RB5_R16G16_FLOAT; sw = WZYX; break;
+			case LAV5_FMT_RGB10A2:
+				rt_fmt = RB5_R10G10B10A2_UNORM; sw = WZYX; break;
+			case LAV5_FMT_BGR10A2:
+				rt_fmt = RB5_R10G10B10A2_UNORM; sw = WXYZ; break;
 			default: /* LAV5_FMT_BGRA8 */
 				rt_fmt = RB5_R8G8B8A8_UNORM; sw = WXYZ; break;
 			}
@@ -569,6 +582,7 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 		set(s, REG_A5XX_SP_FS_MRT_REG(i), A5XX_SP_FS_MRT_REG_COLOR_FORMAT(rt_ok ? rt_fmt : 0) | rt_srgb_sp);
 		zeros(s, REG_A5XX_RB_MRT_FLAG_BUFFER(i), 4);
 	}
+	}
 	/* emit_msaa: one sample */
 	if (!(r->batch_flags & LAV5_BATCH_NO_PROLOGUE)) {
 		pkt4(s, REG_A5XX_TPL1_TP_RAS_MSAA_CNTL, 2);
@@ -580,10 +594,32 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 		pkt4(s, REG_A5XX_GRAS_SC_RAS_MSAA_CNTL, 2);
 		out(s, A5XX_GRAS_SC_RAS_MSAA_CNTL_SAMPLES(MSAA_ONE));
 		out(s, A5XX_GRAS_SC_DEST_MSAA_CNTL_SAMPLES(MSAA_ONE) | A5XX_GRAS_SC_DEST_MSAA_CNTL_MSAA_DISABLE);
+
+		/* Invariant render state (constant across all draws in a batch) */
+		set(s, REG_A5XX_RB_ALPHA_CONTROL, 0);
+		set(s, REG_A5XX_RB_STENCIL_CONTROL, 0);
+		set(s, REG_A5XX_GRAS_LRZ_CNTL, 0);
+		pkt4(s, REG_A5XX_RB_STENCILREFMASK, 2);
+		out(s, 0); out(s, 0);
+		set(s, REG_A5XX_RB_DEPTH_CNTL, 0);
+		set(s, REG_A5XX_RB_DEPTH_PLANE_CNTL, 0);
+		set(s, REG_A5XX_GRAS_SU_DEPTH_PLANE_CNTL, 0);
+		zeros(s, REG_A5XX_GRAS_SU_POLY_OFFSET_SCALE, 3);
+		set(s, REG_A5XX_PC_RASTER_CNTL, 0);
+		set(s, REG_A5XX_GRAS_CL_CNTL, A5XX_GRAS_CL_CNTL_ZERO_GB_SCALE_Z);
+		if (r->hole_gpu != 0) {
+			pkt4(s, REG_A5XX_TPL1_TP_BORDER_COLOR_BASE_ADDR_LO, 2);
+			out(s, (uint32_t)r->hole_gpu);
+			out(s, (uint32_t)(r->hole_gpu >> 32));
+		}
+		set(s, REG_A5XX_TPL1_CS_TEX_COUNT, 0);
+		set(s, REG_A5XX_PC_RESTART_INDEX, 0xffffffff);
+		set(s, REG_A5XX_RB_RENDER_CNTL, 0x8);
+		set(s, REG_A5XX_GRAS_SC_CNTL, 0x8);
 	}
 
 	/* ---- fd5_emit_state ---- */
-	{
+	if (!(r->batch_flags & LAV5_BATCH_SAME_PROG)) {
 		uint32_t rc = 0;
 
 		for (i = 0; i < 8; i++) {
@@ -593,14 +629,6 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 		}
 		set(s, REG_A5XX_RB_RENDER_COMPONENTS, rc);
 	}
-	set(s, REG_A5XX_RB_ALPHA_CONTROL, 0);
-	set(s, REG_A5XX_RB_STENCIL_CONTROL, 0);
-	set(s, REG_A5XX_GRAS_LRZ_CNTL, 0);
-	pkt4(s, REG_A5XX_RB_STENCILREFMASK, 2);
-	out(s, 0); out(s, 0);
-	set(s, REG_A5XX_RB_DEPTH_CNTL, 0);
-	set(s, REG_A5XX_RB_DEPTH_PLANE_CNTL, 0);
-	set(s, REG_A5XX_GRAS_SU_DEPTH_PLANE_CNTL, 0);
 
 	/* scissor (Metal's, top-left origin: clamped to target bounds so 0-width/height never underflows) */
 	{
@@ -623,7 +651,9 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 
 	/* viewport: NDC y up to a window y down (Metal's), z in [0, 1] */
 	(void)vp_x; (void)vp_y;
-	wfi(s);
+	if (!(r->batch_flags & LAV5_BATCH_NO_PROLOGUE)) {
+		wfi(s);
+	}
 	pkt4(s, REG_A5XX_GRAS_CL_VPORT_XOFFSET_0, 6);
 	out(s, A5XX_GRAS_CL_VPORT_XOFFSET_0(r->viewport[0] + r->viewport[2] * 0.5f));
 	out(s, A5XX_GRAS_CL_VPORT_XSCALE_0(r->viewport[2] * 0.5f));
@@ -633,6 +663,7 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 	out(s, A5XX_GRAS_CL_VPORT_ZSCALE_0(r->viewport[5] - r->viewport[4]));
 
 	/* ---- fd5_program_emit ---- */
+	if (!(r->batch_flags & LAV5_BATCH_SAME_PROG)) {
 	pkt4(s, REG_A5XX_HLSQ_VS_CONFIG, 5);
 	out(s, A5XX_HLSQ_VS_CONFIG_CONSTOBJECTOFFSET(vs_constoff) | A5XX_HLSQ_VS_CONFIG_SHADEROBJOFFSET(vs_instroff) | A5XX_HLSQ_VS_CONFIG_ENABLED);
 	out(s, A5XX_HLSQ_FS_CONFIG_CONSTOBJECTOFFSET(fs_constoff) | A5XX_HLSQ_FS_CONFIG_SHADEROBJOFFSET(fs_instroff) | A5XX_HLSQ_FS_CONFIG_ENABLED);
@@ -772,21 +803,19 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 	out(s, 0x0000fcfc);
 	out(s, 0x000000fc);
 	out(s, 0);
+	pkt4(s, REG_A5XX_GRAS_SU_POINT_MINMAX, 2);
+	out(s, A5XX_GRAS_SU_POINT_MINMAX_MIN(1.0f) | A5XX_GRAS_SU_POINT_MINMAX_MAX(VALIDREG(psize_regid) ? 4092.0f : 1.0f));
+	out(s, A5XX_GRAS_SU_POINT_SIZE(1.0f));
+	set(s, REG_A5XX_PC_PRIMITIVE_CNTL, A5XX_PC_PRIMITIVE_CNTL_PROVOKING_VTX_LAST | A5XX_PC_PRIMITIVE_CNTL_STRIDE_IN_VPC(l->max_loc));
+	set(s, REG_A5XX_RB_FS_OUTPUT_CNTL, A5XX_RB_FS_OUTPUT_CNTL_MRT(nrt));
+	set(s, REG_A5XX_SP_FS_OUTPUT_CNTL, A5XX_SP_FS_OUTPUT_CNTL_MRT(nrt) | A5XX_SP_FS_OUTPUT_CNTL_DEPTH_REGID(NOREG) |
+	    A5XX_SP_FS_OUTPUT_CNTL_SAMPLEMASK_REGID(NOREG));
+	} /* !LAV5_BATCH_SAME_PROG */
 
 	/* rasterizer: the cull and the winding; Metal's front face is clockwise unless the encoder says otherwise */
 	set(s, REG_A5XX_GRAS_SU_CNTL, A5XX_GRAS_SU_CNTL_LINEHALFWIDTH(0.5f) | A5XX_GRAS_SU_CNTL_LINE_MODE(BRESENHAM) |
 	    COND(r->cull & 1, A5XX_GRAS_SU_CNTL_CULL_FRONT) | COND(r->cull & 2, A5XX_GRAS_SU_CNTL_CULL_BACK) |
 	    COND(r->front_cw, A5XX_GRAS_SU_CNTL_FRONT_CW));
-	pkt4(s, REG_A5XX_GRAS_SU_POINT_MINMAX, 2);
-	out(s, A5XX_GRAS_SU_POINT_MINMAX_MIN(1.0f) | A5XX_GRAS_SU_POINT_MINMAX_MAX(VALIDREG(psize_regid) ? 4092.0f : 1.0f));
-	out(s, A5XX_GRAS_SU_POINT_SIZE(1.0f));
-	zeros(s, REG_A5XX_GRAS_SU_POLY_OFFSET_SCALE, 3);
-	set(s, REG_A5XX_PC_RASTER_CNTL, 0);
-	set(s, REG_A5XX_GRAS_CL_CNTL, A5XX_GRAS_CL_CNTL_ZERO_GB_SCALE_Z);
-	set(s, REG_A5XX_PC_PRIMITIVE_CNTL, A5XX_PC_PRIMITIVE_CNTL_PROVOKING_VTX_LAST | A5XX_PC_PRIMITIVE_CNTL_STRIDE_IN_VPC(l->max_loc));
-	set(s, REG_A5XX_RB_FS_OUTPUT_CNTL, A5XX_RB_FS_OUTPUT_CNTL_MRT(nrt));
-	set(s, REG_A5XX_SP_FS_OUTPUT_CNTL, A5XX_SP_FS_OUTPUT_CNTL_MRT(nrt) | A5XX_SP_FS_OUTPUT_CNTL_DEPTH_REGID(NOREG) |
-	    A5XX_SP_FS_OUTPUT_CNTL_SAMPLEMASK_REGID(NOREG));
 
 	/* constants of both stages; the vertex stage's driver params are {draw id, vertex offset, first instance, 0, indexed} */
 	{
@@ -835,14 +864,15 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 	{
 		const struct lav5_blend * b0 = &r->blend;
 		uint32_t mask = 0;
+		unsigned nblend = (r->batch_flags & LAV5_BATCH_SAME_RT) ? 1u : A5XX_MAX_RENDER_TARGETS;
 
-		for (i = 0; i < A5XX_MAX_RENDER_TARGETS; i++) {
+		for (i = 0; i < nblend; i++) {
 			int rt_ok = (rt_valid_mask & (1u << i)) != 0;
 			if (rt_ok && (i == 0 ? r->blend : r->blend_x[i]).enable) {
 				mask |= 1u << i;
 			}
 		}
-		for (i = 0; i < A5XX_MAX_RENDER_TARGETS; i++) {
+		for (i = 0; i < nblend; i++) {
 			int rt_ok = (rt_valid_mask & (1u << i)) != 0;
 			const struct lav5_blend * b = i == 0 ? b0 : &r->blend_x[i];
 			uint32_t ctl = A5XX_RB_MRT_CONTROL_ROP_CODE(ROP_COPY) | A5XX_RB_MRT_CONTROL_COMPONENT_ENABLE(rt_ok ? b->writemask : 0);
@@ -966,6 +996,20 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 					case LAV5_FMT_B5G6R5:
 						tfmt = TFMT5_5_6_5_UNORM;
 						sx = A5XX_TEX_Z; sz = A5XX_TEX_X; sw = A5XX_TEX_ONE; break;
+					case LAV5_FMT_R32_UINT:
+						tfmt = TFMT5_32_UINT;
+						sx = A5XX_TEX_X; sy = A5XX_TEX_ZERO; sz = A5XX_TEX_ZERO; sw = A5XX_TEX_ONE; break;
+					case LAV5_FMT_RG16_UNORM:
+						tfmt = TFMT5_16_16_UNORM;
+						sx = A5XX_TEX_X; sy = A5XX_TEX_Y; sz = A5XX_TEX_ZERO; sw = A5XX_TEX_ONE; break;
+					case LAV5_FMT_RG16F:
+						tfmt = TFMT5_16_16_FLOAT;
+						sx = A5XX_TEX_X; sy = A5XX_TEX_Y; sz = A5XX_TEX_ZERO; sw = A5XX_TEX_ONE; break;
+					case LAV5_FMT_RGB10A2:
+						tfmt = TFMT5_10_10_10_2_UNORM; break;
+					case LAV5_FMT_BGR10A2:
+						tfmt = TFMT5_10_10_10_2_UNORM;
+						sx = A5XX_TEX_Z; sz = A5XX_TEX_X; break;
 					default:
 						break;
 					}
@@ -982,14 +1026,8 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 				}
 			}
 		}
-		if (r->hole_gpu != 0) {
-			pkt4(s, REG_A5XX_TPL1_TP_BORDER_COLOR_BASE_ADDR_LO, 2);
-			out(s, (uint32_t)r->hole_gpu);
-			out(s, (uint32_t)(r->hole_gpu >> 32));
-		}
 		set(s, REG_A5XX_TPL1_FS_TEX_COUNT, nt);
 	}
-	set(s, REG_A5XX_TPL1_CS_TEX_COUNT, 0);
 
 	/* vertex buffers: one fetch and one decode per attribute (fd5_emit_vertex_bufs) */
 	for (i = 0; i < r->nattr; i++) {
@@ -1026,9 +1064,6 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 	pkt4(s, REG_A5XX_VFD_INDEX_OFFSET, 2);
 	out(s, r->first);
 	out(s, r->base_instance);
-	set(s, REG_A5XX_PC_RESTART_INDEX, 0xffffffff);
-	set(s, REG_A5XX_RB_RENDER_CNTL, 0x8);
-	set(s, REG_A5XX_GRAS_SC_CNTL, 0x8);
 
 	/* the draw */
 	if (r->index_gpu != 0) {

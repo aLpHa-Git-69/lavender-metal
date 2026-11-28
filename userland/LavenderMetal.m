@@ -103,11 +103,13 @@ struct lbuf {
 };
 
 static io_connect_t gConn;
-static struct lbuf gStream;         /* [0, 16 KB): the PM4 words of a submission; [32 KB, 33 KB): scratch the GPU writes events to */
+static struct lbuf gStream;         /* [0, 32 KB): the PM4 words of a submission; [32 KB, 33 KB): scratch the GPU writes events to */
 static pthread_mutex_t gGPULock = PTHREAD_MUTEX_INITIALIZER;
 
-#define STREAM_WORDS    4096u
+#define STREAM_WORDS    8192u
 #define SCRATCH_OFFSET  0x8000u
+static size_t gMaxSubmitWords = 4096u;
+static uint32_t parity(uint32_t v);
 
 static BOOL
 lavBufNewDirect(size_t len, struct lbuf * b)
@@ -298,7 +300,21 @@ lavOpen(void)
 			return;
 		}
 		memset(gStream.cpu, 0, gStream.len);
-		lavlog("the GPU service is open; stream buffer at GPU %#llx", (unsigned long long)gStream.gpu);
+		/* Probe whether kernel supports 8192-dword (32 KB) PM4 submits (XNU 0326+). */
+		{
+			uint32_t op = 16u, cnt = 4096u; /* CP_NOP with 4096 payload dwords = 4097 dwords */
+			struct lav_submit_buf sb = { gStream.handle, 0, cnt + 1u, 0 };
+			struct lav_submit_out out = { 0, 0 };
+			size_t outsize = sizeof(out);
+			((uint32_t *)gStream.cpu)[0] = 0x70000000u | cnt | (parity(cnt) << 15) | (op << 16) | (parity(op) << 23);
+			if (IOConnectCallStructMethod(gConn, kLavSubmitBuf, &sb, sizeof(sb), &out, &outsize) == KERN_SUCCESS &&
+			    out.fence != 0) {
+				gMaxSubmitWords = STREAM_WORDS;
+			}
+			((uint32_t *)gStream.cpu)[0] = 0;
+		}
+		lavlog("the GPU service is open; stream buffer at GPU %#llx (max %zu dwords)",
+		    (unsigned long long)gStream.gpu, gMaxSubmitWords);
 	});
 	return gConn != 0 && gStream.handle != 0;
 }
@@ -342,7 +358,7 @@ lavSubmit(const uint32_t * words, size_t count)
 	size_t outsize = sizeof(out);
 	kern_return_t kr;
 
-	if (count == 0 || count > STREAM_WORDS) {
+	if (count == 0 || count > gMaxSubmitWords) {
 		return NO;
 	}
 	memcpy(gStream.cpu, words, count * 4);
@@ -654,7 +670,10 @@ deviceNewBuffer(__unused id self, __unused SEL _cmd, uint64_t length, uint64_t o
 	struct bufstate * st;
 	BOOL ok;
 
-	if (length == 0 || length > (16ull << 20) || !lavOpen()) {
+	if (length == 0) {
+		length = 64;
+	}
+	if (length > (16ull << 20) || !lavOpen()) {
 		lavlog("newBufferWithLength:%llu refused", (unsigned long long)length);
 		return nil;
 	}
@@ -680,7 +699,7 @@ deviceNewBufferBytes(id self, SEL _cmd, const void * bytes, uint64_t length, uin
 {
 	id o = deviceNewBuffer(self, _cmd, length, options);
 
-	if (o != nil && bytes != NULL) {
+	if (o != nil && bytes != NULL && length != 0) {
 		memcpy(STATE(o, struct bufstate)->b.cpu, bytes, (size_t)length);
 	}
 	return o;
