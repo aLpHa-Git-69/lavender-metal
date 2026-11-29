@@ -218,6 +218,7 @@ struct lav5_render {
 #define LAV5_BATCH_SAME_RT      8u              /* skip window scissor / resolve / MRT loop (same single RT as prior draw) */
 #define LAV5_BATCH_SAME_PROG    16u             /* skip HLSQ/SP/VPC program regs + shader loads (same VS+FS+RT as prior draw) */
 #define LAV5_BATCH_SAME_VP      32u             /* skip GRAS_CL_VPORT + WFI (identical viewport to prior draw) */
+#define LAV5_BATCH_FLUSH_DEPTH  64u             /* flush/invalidate depth CCU on FB_BARRIER (only when depth used) */
 
 /* the stream of one draw into one colour target, in sysmem (bypass) mode; 0 with *why when refused */
 /* why one stage cannot be drawn with, or NULL (checked again by lav5_build_render) */
@@ -228,6 +229,7 @@ uint32_t lav5_pvtmem_bytes(const struct lav5_stage * s);
 
 size_t lav5_build_render(uint32_t * out, size_t cap, const struct lav5_render * r, const char ** why);
 size_t lav5_emit_render_epilogue(uint32_t * out, size_t cap, uint64_t flush_gpu);
+size_t lav5_emit_render_epilogue_ex(uint32_t * out, size_t cap, uint64_t flush_gpu, int flush_depth);
 
 /* the words of the stream; returns how many, 0 with *why set (a string literal) when the dispatch is refused */
 size_t lav5_build(uint32_t * out, size_t cap, const struct lav5_dispatch * d, const char ** why);

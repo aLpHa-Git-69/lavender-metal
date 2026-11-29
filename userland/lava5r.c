@@ -465,21 +465,25 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 		set(s, REG_A5XX_RB_CCU_CNTL, 0x10000000);
 		set(s, REG_A5XX_RB_CNTL, A5XX_RB_CNTL_WIDTH(0) | A5XX_RB_CNTL_HEIGHT(0) | A5XX_RB_CNTL_BYPASS);
 	} else if (r->batch_flags & LAV5_BATCH_FB_BARRIER) {
-		/* Flush previous draws' colour & depth writes from CCU to memory and invalidate texture caches for fbRead/RTT sampling. */
+		/* Flush previous draws' colour (and depth when active) writes from CCU to memory and invalidate texture caches for fbRead/RTT sampling. */
 		wfi(s);
 		pkt7(s, CP_EVENT_WRITE, 4);
 		out(s, PC_CCU_FLUSH_COLOR_TS);
 		out(s, (uint32_t)r->flush_gpu);
 		out(s, (uint32_t)(r->flush_gpu >> 32));
 		out(s, 0xc0c0c0c1);
-		pkt7(s, CP_EVENT_WRITE, 4);
-		out(s, PC_CCU_FLUSH_DEPTH_TS);
-		out(s, (uint32_t)(r->flush_gpu + 8));
-		out(s, (uint32_t)((r->flush_gpu + 8) >> 32));
-		out(s, 0xd0d0d0d1);
+		if (r->batch_flags & LAV5_BATCH_FLUSH_DEPTH) {
+			pkt7(s, CP_EVENT_WRITE, 4);
+			out(s, PC_CCU_FLUSH_DEPTH_TS);
+			out(s, (uint32_t)(r->flush_gpu + 8));
+			out(s, (uint32_t)((r->flush_gpu + 8) >> 32));
+			out(s, 0xd0d0d0d1);
+		}
 		wfi(s);
-		pkt7(s, CP_EVENT_WRITE, 1);
-		out(s, PC_CCU_INVALIDATE_DEPTH);
+		if (r->batch_flags & LAV5_BATCH_FLUSH_DEPTH) {
+			pkt7(s, CP_EVENT_WRITE, 1);
+			out(s, PC_CCU_INVALIDATE_DEPTH);
+		}
 		pkt7(s, CP_EVENT_WRITE, 1);
 		out(s, PC_CCU_INVALIDATE_COLOR);
 		wfi(s);
@@ -1169,7 +1173,7 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 }
 
 size_t
-lav5_emit_render_epilogue(uint32_t * words, size_t cap, uint64_t flush_gpu)
+lav5_emit_render_epilogue_ex(uint32_t * words, size_t cap, uint64_t flush_gpu, int flush_depth)
 {
 	struct st st = { words, 0, cap, 0 }, * s = &st;
 
@@ -1181,11 +1185,13 @@ lav5_emit_render_epilogue(uint32_t * words, size_t cap, uint64_t flush_gpu)
 	out(s, (uint32_t)flush_gpu);
 	out(s, (uint32_t)(flush_gpu >> 32));
 	out(s, 0xc0c0c0c0);
-	pkt7(s, CP_EVENT_WRITE, 4);
-	out(s, PC_CCU_FLUSH_DEPTH_TS);
-	out(s, (uint32_t)(flush_gpu + 8));
-	out(s, (uint32_t)((flush_gpu + 8) >> 32));
-	out(s, 0xd0d0d0d0);
+	if (flush_depth) {
+		pkt7(s, CP_EVENT_WRITE, 4);
+		out(s, PC_CCU_FLUSH_DEPTH_TS);
+		out(s, (uint32_t)(flush_gpu + 8));
+		out(s, (uint32_t)((flush_gpu + 8) >> 32));
+		out(s, 0xd0d0d0d0);
+	}
 	wfi(s);
 	pkt7(s, CP_EVENT_WRITE, 1);
 	out(s, CACHE_FLUSH);
@@ -1198,4 +1204,10 @@ lav5_emit_render_epilogue(uint32_t * words, size_t cap, uint64_t flush_gpu)
 	pkt7(s, CP_WAIT_MEM_WRITES, 0);
 	wfi(s);
 	return s->over ? 0 : s->n;
+}
+
+size_t
+lav5_emit_render_epilogue(uint32_t * words, size_t cap, uint64_t flush_gpu)
+{
+	return lav5_emit_render_epilogue_ex(words, cap, flush_gpu, 1);
 }

@@ -376,7 +376,7 @@ cbSyncSurfaces(struct cbstate * st)
 			}
 			ts = STATE(tex, struct texstate);
 			if (ts->zeroCopy) {
-				lavSurfaceSync(ts->surfaceId, 1);
+				/* SweetFramebuffer::directPresent() / texGetBytes() / runCopyTex() flush dcache right before any CPU read; skip duplicate 10 MB sync here. */
 				ts->lastSeed = IOSurfaceGetSeed(ts->surface);
 				ts->seedValid = YES;
 				if (syncLog < 12) {
@@ -2429,6 +2429,7 @@ struct draw_batch {
 	uint32_t nwritten;
 	uint64_t last_rt_gpu;
 	uint64_t last_depth_gpu;
+	BOOL used_depth;
 	uint32_t last_rt_w, last_rt_h, last_rt_pitch, last_rt_fmt, last_nrt;
 	uint64_t last_vs_code, last_fs_code;
 	float last_vp[6];
@@ -2447,6 +2448,7 @@ drawBatchReset(struct draw_batch * b)
 	b->nwritten = 0;
 	b->last_rt_gpu = 0;
 	b->last_depth_gpu = 0;
+	b->used_depth = NO;
 	b->last_nrt = 0;
 	b->last_vs_code = 0;
 	b->last_fs_code = 0;
@@ -2477,7 +2479,7 @@ drawBatchFlushImpl(struct draw_batch * b)
 	if (b->len == 0) {
 		return YES;
 	}
-	ep = lav5_emit_render_epilogue(b->words + b->len, gMaxSubmitWords - b->len, gStream.gpu + SCRATCH_OFFSET + 64);
+	ep = lav5_emit_render_epilogue_ex(b->words + b->len, gMaxSubmitWords - b->len, gStream.gpu + SCRATCH_OFFSET + 64, b->used_depth ? 1 : 0);
 	if (ep == 0) {
 		lavlog("draw batch epilogue overflow (len %zu)", b->len);
 		drawBatchReset(b);
@@ -2601,7 +2603,7 @@ drawBatchTryClear(struct op * op)
 	if (!ensureClearProgLocked()) {
 		return NO;
 	}
-	if (gBytes.handle == 0 && !lavBufNew(262144, &gBytes)) {
+	if (gBytes.handle == 0 && !lavBufNew(1048576, &gBytes)) {
 		return NO;
 	}
 	if (b->len > 0 && (b->boff + 256u > gBytes.len || b->len + 400u + DRAW_BATCH_RESERVE_EPILOGUE > gMaxSubmitWords)) {
@@ -2734,7 +2736,7 @@ drawBatchAdd(struct op * op)
 	if (d->count == 0 || d->instances == 0) {
 		return YES;
 	}
-	if (gBytes.handle == 0 && !lavBufNew(262144, &gBytes)) {
+	if (gBytes.handle == 0 && !lavBufNew(1048576, &gBytes)) {
 		return NO;
 	}
 	/* Flush first if gBytes scratch is running low or PM4 batch buffer is nearly full. */
@@ -2912,7 +2914,7 @@ retry:;
 		BOOL same_prog = (same_rt && r->vs_code == b->last_vs_code && r->fs_code == b->last_fs_code);
 
 		r->batch_flags = LAV5_BATCH_NO_EPILOGUE | (b->len > 0 ? LAV5_BATCH_NO_PROLOGUE : 0u) |
-		    (need_barrier ? LAV5_BATCH_FB_BARRIER : 0u) |
+		    (need_barrier ? (LAV5_BATCH_FB_BARRIER | (b->used_depth ? LAV5_BATCH_FLUSH_DEPTH : 0u)) : 0u) |
 		    (same_rt ? LAV5_BATCH_SAME_RT : 0u) |
 		    (same_vp ? LAV5_BATCH_SAME_VP : 0u) |
 		    (same_prog ? LAV5_BATCH_SAME_PROG : 0u);
@@ -2934,6 +2936,9 @@ retry:;
 	b->total_draws++;
 	b->last_rt_gpu = r->rt_gpu;
 	b->last_depth_gpu = r->depth_gpu;
+	if (r->depth_gpu != 0) {
+		b->used_depth = YES;
+	}
 	b->last_rt_w = r->rt_width;
 	b->last_rt_h = r->rt_height;
 	b->last_rt_pitch = r->rt_pitch;
