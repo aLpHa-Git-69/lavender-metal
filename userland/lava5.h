@@ -207,6 +207,7 @@ struct lav5_render {
 #define LAV5_BATCH_FB_BARRIER   4u              /* emit in-stream CCU flush + UCHE invalidate before this draw */
 #define LAV5_BATCH_SAME_RT      8u              /* skip window scissor / resolve / MRT loop (same single RT as prior draw) */
 #define LAV5_BATCH_SAME_PROG    16u             /* skip HLSQ/SP/VPC program regs + shader loads (same VS+FS+RT as prior draw) */
+#define LAV5_BATCH_SAME_VP      32u             /* skip GRAS_CL_VPORT + WFI (identical viewport to prior draw) */
 
 /* the stream of one draw into one colour target, in sysmem (bypass) mode; 0 with *why when refused */
 /* why one stage cannot be drawn with, or NULL (checked again by lav5_build_render) */

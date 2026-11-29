@@ -451,6 +451,7 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 	fs_instroff = 64 - fs_instrlen;
 
 	/* ---- fd5_emit_sysmem_prep ---- */
+	int did_wfi = 0;
 	if (!(r->batch_flags & LAV5_BATCH_NO_PROLOGUE)) {
 		restore(s);
 		pkt7(s, CP_SKIP_IB2_ENABLE_GLOBAL, 1);
@@ -460,6 +461,7 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 		set(s, REG_A5XX_PC_POWER_CNTL, 1);
 		set(s, REG_A5XX_VFD_POWER_CNTL, 1);
 		wfi(s);
+		did_wfi = 1;
 		set(s, REG_A5XX_RB_CCU_CNTL, 0x10000000);
 		set(s, REG_A5XX_RB_CNTL, A5XX_RB_CNTL_WIDTH(0) | A5XX_RB_CNTL_HEIGHT(0) | A5XX_RB_CNTL_BYPASS);
 	} else if (r->batch_flags & LAV5_BATCH_FB_BARRIER) {
@@ -474,8 +476,14 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 		pkt4(s, REG_A5XX_UCHE_CACHE_INVALIDATE_MIN_LO, 5);
 		out(s, 0); out(s, 0); out(s, 0); out(s, 0); out(s, 0x12);
 		wfi(s);
+		did_wfi = 1;
 	}
 	if (!(r->batch_flags & LAV5_BATCH_SAME_RT)) {
+		/* Switching RT mid-batch requires WFI so prior draw finishes before RB_MRT_BUF_INFO changes. */
+		if (!did_wfi) {
+			wfi(s);
+			did_wfi = 1;
+		}
 		pkt4(s, REG_A5XX_GRAS_SC_WINDOW_SCISSOR_TL, 2);
 		out(s, A5XX_GRAS_SC_WINDOW_SCISSOR_TL_X(0) | A5XX_GRAS_SC_WINDOW_SCISSOR_TL_Y(0));
 		out(s, A5XX_GRAS_SC_WINDOW_SCISSOR_BR_X(r->rt_width - 1) | A5XX_GRAS_SC_WINDOW_SCISSOR_BR_Y(r->rt_height - 1));
@@ -649,22 +657,31 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 		out(s, A5XX_GRAS_SC_VIEWPORT_SCISSOR_TL_0_X(sx1) | A5XX_GRAS_SC_VIEWPORT_SCISSOR_TL_0_Y(sy1));
 	}
 
-	/* viewport: NDC y up to a window y down (Metal's), z in [0, 1] */
+	/* viewport: NDC y up to a window y down (Metal's), z in [0, 1].
+	 * On A5xx, GRAS_CL_VPORT_* requires WFI before changing (non-context-safe); skip both when unchanged! */
 	(void)vp_x; (void)vp_y;
-	if (!(r->batch_flags & LAV5_BATCH_NO_PROLOGUE)) {
-		wfi(s);
+	if (!(r->batch_flags & LAV5_BATCH_SAME_VP)) {
+		if (!did_wfi) {
+			wfi(s);
+			did_wfi = 1;
+		}
+		pkt4(s, REG_A5XX_GRAS_CL_VPORT_XOFFSET_0, 6);
+		out(s, A5XX_GRAS_CL_VPORT_XOFFSET_0(r->viewport[0] + r->viewport[2] * 0.5f));
+		out(s, A5XX_GRAS_CL_VPORT_XSCALE_0(r->viewport[2] * 0.5f));
+		out(s, A5XX_GRAS_CL_VPORT_YOFFSET_0(r->viewport[1] + r->viewport[3] * 0.5f));
+		out(s, A5XX_GRAS_CL_VPORT_YSCALE_0(-r->viewport[3] * 0.5f));
+		out(s, A5XX_GRAS_CL_VPORT_ZOFFSET_0(r->viewport[4]));
+		out(s, A5XX_GRAS_CL_VPORT_ZSCALE_0(r->viewport[5] - r->viewport[4]));
 	}
-	pkt4(s, REG_A5XX_GRAS_CL_VPORT_XOFFSET_0, 6);
-	out(s, A5XX_GRAS_CL_VPORT_XOFFSET_0(r->viewport[0] + r->viewport[2] * 0.5f));
-	out(s, A5XX_GRAS_CL_VPORT_XSCALE_0(r->viewport[2] * 0.5f));
-	out(s, A5XX_GRAS_CL_VPORT_YOFFSET_0(r->viewport[1] + r->viewport[3] * 0.5f));
-	out(s, A5XX_GRAS_CL_VPORT_YSCALE_0(-r->viewport[3] * 0.5f));
-	out(s, A5XX_GRAS_CL_VPORT_ZOFFSET_0(r->viewport[4]));
-	out(s, A5XX_GRAS_CL_VPORT_ZSCALE_0(r->viewport[5] - r->viewport[4]));
 
 	/* ---- fd5_program_emit ---- */
 	if (!(r->batch_flags & LAV5_BATCH_SAME_PROG)) {
-	pkt4(s, REG_A5XX_HLSQ_VS_CONFIG, 5);
+		/* Loading new shader instructions / HLSQ config requires WFI so in-flight fibers aren't clobbered. */
+		if (!did_wfi) {
+			wfi(s);
+			did_wfi = 1;
+		}
+		pkt4(s, REG_A5XX_HLSQ_VS_CONFIG, 5);
 	out(s, A5XX_HLSQ_VS_CONFIG_CONSTOBJECTOFFSET(vs_constoff) | A5XX_HLSQ_VS_CONFIG_SHADEROBJOFFSET(vs_instroff) | A5XX_HLSQ_VS_CONFIG_ENABLED);
 	out(s, A5XX_HLSQ_FS_CONFIG_CONSTOBJECTOFFSET(fs_constoff) | A5XX_HLSQ_FS_CONFIG_SHADEROBJOFFSET(fs_instroff) | A5XX_HLSQ_FS_CONFIG_ENABLED);
 	out(s, A5XX_HLSQ_HS_CONFIG_CONSTOBJECTOFFSET(fs_constoff + fs_constlen) | A5XX_HLSQ_HS_CONFIG_SHADEROBJOFFSET(fs_instroff));

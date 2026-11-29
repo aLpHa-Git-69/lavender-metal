@@ -2148,6 +2148,8 @@ struct draw_batch {
 	uint64_t last_rt_gpu;
 	uint32_t last_rt_w, last_rt_h, last_rt_pitch, last_rt_fmt, last_nrt;
 	uint64_t last_vs_code, last_fs_code;
+	float last_vp[6];
+	BOOL last_vp_valid;
 	struct lav5_render r;
 };
 
@@ -2164,6 +2166,7 @@ drawBatchReset(struct draw_batch * b)
 	b->last_nrt = 0;
 	b->last_vs_code = 0;
 	b->last_fs_code = 0;
+	b->last_vp_valid = NO;
 }
 
 static void
@@ -2412,11 +2415,14 @@ retry:;
 		    r->rt_gpu == b->last_rt_gpu && r->rt_width == b->last_rt_w &&
 		    r->rt_height == b->last_rt_h && r->rt_pitch == b->last_rt_pitch &&
 		    r->rt_format == b->last_rt_fmt);
+		BOOL same_vp = (b->len > 0 && !need_barrier && b->last_vp_valid &&
+		    memcmp(r->viewport, b->last_vp, sizeof(b->last_vp)) == 0);
 		BOOL same_prog = (same_rt && r->vs_code == b->last_vs_code && r->fs_code == b->last_fs_code);
 
 		r->batch_flags = LAV5_BATCH_NO_EPILOGUE | (b->len > 0 ? LAV5_BATCH_NO_PROLOGUE : 0u) |
 		    (need_barrier ? LAV5_BATCH_FB_BARRIER : 0u) |
 		    (same_rt ? LAV5_BATCH_SAME_RT : 0u) |
+		    (same_vp ? LAV5_BATCH_SAME_VP : 0u) |
 		    (same_prog ? LAV5_BATCH_SAME_PROG : 0u);
 	}
 	n = lav5_build_render(b->words + b->len, gMaxSubmitWords - b->len - DRAW_BATCH_RESERVE_EPILOGUE, r, &why);
@@ -2442,6 +2448,8 @@ retry:;
 	b->last_nrt = r->nrt;
 	b->last_vs_code = r->vs_code;
 	b->last_fs_code = r->fs_code;
+	memcpy(b->last_vp, r->viewport, sizeof(b->last_vp));
+	b->last_vp_valid = YES;
 	for (uint32_t i = 0; i < r->nrt; i++) {
 		if (r->rt[i].valid) {
 			drawBatchMarkRT(b, r->rt[i].gpu);
