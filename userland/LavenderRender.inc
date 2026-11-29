@@ -1720,6 +1720,36 @@ f32ToF16(float f)
 	return (uint16_t)(sign | ((exp - 112) << 10) | (mant >> 13));
 }
 
+static void
+fillRowFast32(uint8_t * dst, uint32_t px, size_t nbytes)
+{
+#if defined(__aarch64__)
+	uint8_t * d = dst;
+	size_t c128 = nbytes >> 7;
+	if (c128 != 0) {
+		__asm__ volatile(
+		    "dup v0.4s, %w[p]\n"
+		    "1:\n"
+		    "stnp q0, q0, [%[d]]\n"
+		    "stnp q0, q0, [%[d], #32]\n"
+		    "stnp q0, q0, [%[d], #64]\n"
+		    "stnp q0, q0, [%[d], #96]\n"
+		    "add %[d], %[d], #128\n"
+		    "subs %[c], %[c], #1\n"
+		    "b.ne 1b\n"
+		    : [d] "+r"(d), [c] "+r"(c128)
+		    : [p] "r"(px)
+		    : "v0", "cc", "memory");
+		nbytes &= 127u;
+	}
+	if (nbytes != 0) {
+		memset_pattern4(d, &px, nbytes);
+	}
+#else
+	memset_pattern4(dst, &px, nbytes);
+#endif
+}
+
 static BOOL
 runClear(struct op * op)
 {
@@ -1792,8 +1822,24 @@ runClear(struct op * op)
 			px = (t->format == PF_BGRA8 || t->format == PF_BGRA8_SRGB) ?
 			    (b | g << 8 | r << 16 | a << 24) : (r | g << 8 | b << 16 | a << 24);
 		}
-		for (uint32_t y = 0; y < t->height; y++) {
-			memset_pattern4(cpuBase + (size_t)y * rowPitch, &px, rowBytes);
+		if (t->height >= 64 && (size_t)t->height * rowBytes >= 131072) {
+			const size_t nthr = 4;
+			uint32_t rows = t->height;
+			dispatch_apply(nthr, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t band) {
+				uint32_t y0 = (uint32_t)((rows * band) / nthr);
+				uint32_t y1 = (uint32_t)((rows * (band + 1)) / nthr);
+				if (rowPitch == rowBytes) {
+					fillRowFast32(cpuBase + (size_t)y0 * rowPitch, px, (size_t)(y1 - y0) * rowBytes);
+				} else {
+					for (uint32_t y = y0; y < y1; y++) {
+						fillRowFast32(cpuBase + (size_t)y * rowPitch, px, rowBytes);
+					}
+				}
+			});
+		} else {
+			for (uint32_t y = 0; y < t->height; y++) {
+				fillRowFast32(cpuBase + (size_t)y * rowPitch, px, rowBytes);
+			}
 		}
 	} else if (t->bpp == 8) {
 		uint64_t px = 0;
@@ -1870,10 +1916,25 @@ runCopyTex(struct op * op)
 		dPitch = IOSurfaceGetBytesPerRow(d->surface);
 		dLocked = YES;
 	}
-	for (uint64_t y = 0; y < ct->h; y++) {
-		memcpy(dBase + (ct->dy + y) * dPitch + ct->dx * d->bpp,
-		    sBase + (ct->sy + y) * sPitch + ct->sx * s->bpp,
-		    (size_t)ct->w * s->bpp);
+	{
+		size_t rowBytes = (size_t)ct->w * s->bpp;
+		if (ct->h >= 64 && ct->h * rowBytes >= 131072) {
+			const size_t nthr = 4;
+			uint64_t rows = ct->h;
+			dispatch_apply(nthr, dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^(size_t band) {
+				uint64_t y0 = (rows * band) / nthr;
+				uint64_t y1 = (rows * (band + 1)) / nthr;
+				for (uint64_t y = y0; y < y1; y++) {
+					copyRowFast(dBase + (ct->dy + y) * dPitch + ct->dx * d->bpp,
+					    sBase + (ct->sy + y) * sPitch + ct->sx * s->bpp, rowBytes);
+				}
+			});
+		} else {
+			for (uint64_t y = 0; y < ct->h; y++) {
+				copyRowFast(dBase + (ct->dy + y) * dPitch + ct->dx * d->bpp,
+				    sBase + (ct->sy + y) * sPitch + ct->sx * s->bpp, rowBytes);
+			}
+		}
 	}
 	if (dLocked) {
 		IOSurfaceUnlock(d->surface, 0, NULL);
