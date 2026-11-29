@@ -6,6 +6,7 @@ registerRenderClasses(Class device)
 	static const char * const tex[] = { "MTLTexture", "MTLResource", NULL };
 	static const char * const rps[] = { "MTLRenderPipelineState", NULL };
 	static const char * const smp[] = { "MTLSamplerState", NULL };
+	static const char * const dss[] = { "MTLDepthStencilState", NULL };
 	static const char * const rce[] = { "MTLRenderCommandEncoder", "MTLCommandEncoder", NULL };
 
 	if ((gTextureClass = newClass("LavenderMetalTexture", "_MTLTexture")) != Nil) {
@@ -64,6 +65,15 @@ registerRenderClasses(Class device)
 		objc_registerClassPair(gSamplerClass);
 		ADD(device, "newSamplerStateWithDescriptor:", deviceNewSampler, "@@:@");
 	}
+	if ((gDepthStencilClass = newClass("LavenderMetalDepthStencil", "_MTLDepthStencilState")) != Nil) {
+		declareNamed(gDepthStencilClass, dss);
+		addStubForwarding(gDepthStencilClass);
+		ADD(gDepthStencilClass, "device", objDevice, "@@:");
+		ADD(gDepthStencilClass, "label", dssLabel, "@@:");
+		ADD(gDepthStencilClass, "dealloc", dssDealloc, "v@:");
+		objc_registerClassPair(gDepthStencilClass);
+		ADD(device, "newDepthStencilStateWithDescriptor:", deviceNewDepthStencil, "@@:@");
+	}
 	if ((gRenderClass = newClass("LavenderMetalRenderEncoder", "_MTLCommandEncoder")) != Nil) {
 		declareNamed(gRenderClass, rce);
 		addStubForwarding(gRenderClass);
@@ -91,7 +101,7 @@ registerRenderClasses(Class device)
 		ADD(gRenderClass, "setFrontFacingWinding:", rencSetWinding, "v@:Q");
 		ADD(gRenderClass, "setTriangleFillMode:", rencIgnore, "v@:Q");
 		ADD(gRenderClass, "setDepthClipMode:", rencIgnore, "v@:Q");
-		ADD(gRenderClass, "setDepthStencilState:", rencIgnoreObj, "v@:@");
+		ADD(gRenderClass, "setDepthStencilState:", rencSetDepthStencil, "v@:@");
 		ADD(gRenderClass, "drawPrimitives:vertexStart:vertexCount:", rencDraw, "v@:QQQ");
 		ADD(gRenderClass, "drawPrimitives:vertexStart:vertexCount:instanceCount:", rencDrawInstanced, "v@:QQQQ");
 		ADD(gRenderClass, "drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:", rencDrawBase, "v@:QQQQQ");

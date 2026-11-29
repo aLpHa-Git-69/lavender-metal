@@ -144,6 +144,10 @@ enum lav5_fmt {
 	LAV5_FMT_RG16F      = 16,
 	LAV5_FMT_RGB10A2    = 17,
 	LAV5_FMT_BGR10A2    = 18,
+	LAV5_FMT_D16        = 19,
+	LAV5_FMT_D32F       = 20,
+	LAV5_FMT_D24_S8     = 21,
+	LAV5_FMT_STENCIL8   = 22,
 };
 
 /* a texture bound for the fragment stage: linear 2D */
@@ -199,6 +203,12 @@ struct lav5_render {
 	uint32_t nrt;                               /* colour targets of the pass; 0: just the rt_* one. rt[0] is then rt_*, rt[1..] the others */
 	struct lav5_rt rt[8];
 	struct lav5_blend blend_x[8];               /* blend of targets 1.. ([0] is `blend`) */
+	uint64_t depth_gpu;                         /* 0: no depth buffer */
+	uint32_t depth_pitch;                       /* bytes, 64-byte aligned */
+	uint32_t depth_format;                      /* enum a5xx_depth_format: 0 NONE, 1 D16, 2 D24_S8, 4 D32 */
+	uint32_t depth_test;                        /* 1: Z test enabled */
+	uint32_t depth_write;                       /* 1: Z write enabled */
+	uint32_t depth_func;                        /* enum adreno_compare_func 0..7 (matches MTLCompareFunction) */
 	uint32_t batch_flags;                       /* LAV5_BATCH_* for multi-draw PM4 batching */
 };
 

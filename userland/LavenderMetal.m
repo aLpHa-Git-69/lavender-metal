@@ -524,7 +524,7 @@ static unsigned int gPort;
 static Protocol * gProtocols[96];
 static unsigned gProtocolCount;
 static Class gBufferClass, gQueueClass, gCommandBufferClass, gBlitClass;
-static Class gTextureClass, gRenderPipeClass, gRenderClass, gSamplerClass;
+static Class gTextureClass, gRenderPipeClass, gRenderClass, gSamplerClass, gDepthStencilClass;
 
 static void
 keepProtocol(Protocol * p)
@@ -839,6 +839,8 @@ struct draw {
 	id pipeline;                            /* retained */
 	id target;                              /* retained texture */
 	id xtarget[8];                          /* retained: colour targets 1.. */
+	id depthTarget;                         /* retained: depth attachment texture */
+	uint32_t depthTest, depthWrite, depthFunc;
 	id vbuf[LAV5_MAX_BUFFERS];              /* retained: setVertexBuffer: */
 	uint64_t voff[LAV5_MAX_BUFFERS];
 	uint8_t * vbytes[LAV5_MAX_BUFFERS];     /* setVertexBytes:, a copy */
@@ -961,6 +963,7 @@ cbFreeOps(struct cbstate * st)
 
 			[w->pipeline release];
 			[w->target release];
+			[w->depthTarget release];
 			for (int j = 1; j < 8; j++) {
 				[w->xtarget[j] release];
 			}
@@ -1103,9 +1106,12 @@ encCopyTex(id self, __unused SEL _cmd, id src, __unused uint64_t sslice, uint64_
 	ct->dlevel = dlevel;
 }
 
+static void texGenerateMipmaps(id texture);
+
 static void
-encGenMips(__unused id self, __unused SEL _cmd, __unused id texture)
+encGenMips(__unused id self, __unused SEL _cmd, id texture)
 {
+	texGenerateMipmaps(texture);
 }
 
 static void

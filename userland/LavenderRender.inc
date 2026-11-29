@@ -46,6 +46,11 @@ msgAt(id o, const char * sel, uint64_t i)
 #define PF_BGR10A2    94
 #define PF_RG32F      105
 #define PF_RGBA16F    115
+#define PF_D16_UNORM  250
+#define PF_D32F       252
+#define PF_STENCIL8   253
+#define PF_D24_S8     255
+#define PF_D32F_S8    260
 
 static uint32_t
 lavFmtFromMetal(uint32_t mtlFmt, uint32_t * bpp)
@@ -71,7 +76,31 @@ lavFmtFromMetal(uint32_t mtlFmt, uint32_t * bpp)
 	case PF_BGR10A2:    if (bpp) *bpp = 4; return LAV5_FMT_BGR10A2;
 	case PF_RG32F:      if (bpp) *bpp = 8; return LAV5_FMT_RG32F;
 	case PF_RGBA16F:    if (bpp) *bpp = 8; return LAV5_FMT_RGBA16F;
+	case PF_D16_UNORM:  if (bpp) *bpp = 2; return LAV5_FMT_D16;
+	case PF_D32F:       if (bpp) *bpp = 4; return LAV5_FMT_D32F;
+	case PF_D32F_S8:    if (bpp) *bpp = 4; return LAV5_FMT_D32F;
+	case PF_D24_S8:     if (bpp) *bpp = 4; return LAV5_FMT_D24_S8;
+	case PF_STENCIL8:   if (bpp) *bpp = 1; return LAV5_FMT_STENCIL8;
 	default:            if (bpp) *bpp = 0; return 0xffu;
+	}
+}
+
+static BOOL
+mtlFmtIsDepthStencil(uint32_t mtlFmt)
+{
+	return mtlFmt == PF_D16_UNORM || mtlFmt == PF_D32F || mtlFmt == PF_D32F_S8 ||
+	    mtlFmt == PF_D24_S8 || mtlFmt == PF_STENCIL8;
+}
+
+static uint32_t
+a5xxDepthFmtFromMetal(uint32_t mtlFmt)
+{
+	switch (mtlFmt) {
+	case PF_D16_UNORM: return 1u;   /* DEPTH5_16 */
+	case PF_D24_S8:    return 2u;   /* DEPTH5_24_8 */
+	case PF_D32F:
+	case PF_D32F_S8:   return 4u;   /* DEPTH5_32 */
+	default:           return 0u;   /* DEPTH5_NONE */
 	}
 }
 
@@ -119,8 +148,12 @@ deviceNewTexture(__unused id self, __unused SEL _cmd, id desc)
 	pitch = ((size_t)w * bpp + 63) & ~(size_t)63;
 	len = pitch * (size_t)h;
 	if (mips > 1) {
-		/* room for the whole chain (under 4/3 of the base level); only level 0 is drawn to and sampled for now */
-		len = len + len / 2;
+		size_t mw = (size_t)w, mh = (size_t)h;
+		for (uint64_t l = 1; l < mips && l < 16; l++) {
+			mw = mw > 1 ? mw >> 1 : 1;
+			mh = mh > 1 ? mh >> 1 : 1;
+			len += ((mw * bpp + 63u) & ~(size_t)63u) * mh;
+		}
 	}
 	if (len > (16u << 20)) {
 		lavlog("newTexture %llux%llu fmt %llu len %zu > 16MB refused", (unsigned long long)w, (unsigned long long)h,
@@ -643,15 +676,50 @@ texSetLabel(id self, __unused SEL _cmd, id label)
 }
 
 static BOOL
+texMipLayout(const struct texstate * st, uint64_t level, size_t * outOff, uint32_t * outW, uint32_t * outH, size_t * outPitch)
+{
+	size_t off = 0;
+	uint32_t mw = st->width, mh = st->height;
+	size_t mp = st->pitch;
+
+	if (level >= st->mips || level >= 16) {
+		return NO;
+	}
+	for (uint64_t l = 0; l < level; l++) {
+		off += mp * mh;
+		mw = mw > 1 ? mw >> 1 : 1;
+		mh = mh > 1 ? mh >> 1 : 1;
+		mp = ((size_t)mw * st->bpp + 63u) & ~(size_t)63u;
+	}
+	if (off + mp * mh > st->b.len) {
+		return NO;
+	}
+	if (outOff) *outOff = off;
+	if (outW) *outW = mw;
+	if (outH) *outH = mh;
+	if (outPitch) *outPitch = mp;
+	return YES;
+}
+
+static BOOL
 texRegionOk(struct texstate * st, LavRegion r, uint64_t level)
 {
-	return level == 0 && r.origin.x + r.size.width <= st->width && r.origin.y + r.size.height <= st->height;
+	uint32_t mw = 0, mh = 0;
+
+	if (level > 0 && st->zeroCopy) {
+		return NO;
+	}
+	if (!texMipLayout(st, level, NULL, &mw, &mh, NULL)) {
+		return NO;
+	}
+	return r.origin.x + r.size.width <= mw && r.origin.y + r.size.height <= mh;
 }
 
 static void
 texGetBytes(id self, __unused SEL _cmd, void * dst, uint64_t pitch, LavRegion r, uint64_t level)
 {
 	struct texstate * st = STATE(self, struct texstate);
+	size_t moff = 0, mpitch = 0;
 
 	if (!texRegionOk(st, r, level)) {
 		lavlog("getBytes: region outside the texture");
@@ -671,9 +739,10 @@ texGetBytes(id self, __unused SEL _cmd, void * dst, uint64_t pitch, LavRegion r,
 		}
 		return;
 	}
+	texMipLayout(st, level, &moff, NULL, NULL, &mpitch);
 	surfacePullIfDirty(st);
 	for (uint64_t y = 0; y < r.size.height; y++) {
-		memcpy((uint8_t *)dst + y * pitch, (uint8_t *)st->b.cpu + (r.origin.y + y) * st->pitch + r.origin.x * st->bpp,
+		memcpy((uint8_t *)dst + y * pitch, (uint8_t *)st->b.cpu + moff + (r.origin.y + y) * mpitch + r.origin.x * st->bpp,
 		    r.size.width * st->bpp);
 	}
 }
@@ -688,6 +757,7 @@ static void
 texReplace(id self, __unused SEL _cmd, LavRegion r, uint64_t level, const void * src, uint64_t pitch)
 {
 	struct texstate * st = STATE(self, struct texstate);
+	size_t moff = 0, mpitch = 0;
 
 	if (!texRegionOk(st, r, level)) {
 		lavlog("replaceRegion: region outside the texture");
@@ -709,8 +779,9 @@ texReplace(id self, __unused SEL _cmd, LavRegion r, uint64_t level, const void *
 		}
 		return;
 	}
+	texMipLayout(st, level, &moff, NULL, NULL, &mpitch);
 	for (uint64_t y = 0; y < r.size.height; y++) {
-		memcpy((uint8_t *)st->b.cpu + (r.origin.y + y) * st->pitch + r.origin.x * st->bpp, (const uint8_t *)src + y * pitch,
+		memcpy((uint8_t *)st->b.cpu + moff + (r.origin.y + y) * mpitch + r.origin.x * st->bpp, (const uint8_t *)src + y * pitch,
 		    r.size.width * st->bpp);
 	}
 }
@@ -719,6 +790,75 @@ static void
 texReplaceSlice(id self, SEL cmd, LavRegion r, uint64_t level, __unused uint64_t slice, const void * src, uint64_t pitch, __unused uint64_t image)
 {
 	texReplace(self, cmd, r, level, src, pitch);
+}
+
+static void
+texGenerateMipmaps(id texture)
+{
+	struct texstate * st;
+
+	if (texture == nil || object_getClass(texture) != gTextureClass) {
+		return;
+	}
+	st = STATE(texture, struct texstate);
+	if (st->mips <= 1 || st->zeroCopy || st->b.cpu == NULL) {
+		return;
+	}
+	surfacePullIfDirty(st);
+	for (uint32_t lvl = 1; lvl < st->mips && lvl < 16; lvl++) {
+		size_t soff = 0, spitch = 0, doff = 0, dpitch = 0;
+		uint32_t sw = 0, sh = 0, dw = 0, dh = 0;
+		const uint8_t * sp;
+		uint8_t * dp;
+
+		if (!texMipLayout(st, lvl - 1, &soff, &sw, &sh, &spitch) ||
+		    !texMipLayout(st, lvl, &doff, &dw, &dh, &dpitch)) {
+			break;
+		}
+		sp = (const uint8_t *)st->b.cpu + soff;
+		dp = (uint8_t *)st->b.cpu + doff;
+		if (st->bpp == 4 && (st->format == PF_RGBA8 || st->format == PF_RGBA8_SRGB ||
+		    st->format == PF_BGRA8 || st->format == PF_BGRA8_SRGB)) {
+			for (uint32_t y = 0; y < dh; y++) {
+				uint32_t y0 = y * 2, y1 = (y0 + 1 < sh) ? y0 + 1 : y0;
+				const uint8_t * r0 = sp + (size_t)y0 * spitch;
+				const uint8_t * r1 = sp + (size_t)y1 * spitch;
+				uint8_t * dst = dp + (size_t)y * dpitch;
+				for (uint32_t x = 0; x < dw; x++) {
+					uint32_t x0 = x * 2, x1 = (x0 + 1 < sw) ? x0 + 1 : x0;
+					const uint8_t * p00 = r0 + (size_t)x0 * 4;
+					const uint8_t * p10 = r0 + (size_t)x1 * 4;
+					const uint8_t * p01 = r1 + (size_t)x0 * 4;
+					const uint8_t * p11 = r1 + (size_t)x1 * 4;
+					uint8_t * out = dst + (size_t)x * 4;
+					for (int c = 0; c < 4; c++) {
+						out[c] = (uint8_t)((p00[c] + p10[c] + p01[c] + p11[c] + 2u) >> 2);
+					}
+				}
+			}
+		} else if (st->bpp == 1) {
+			for (uint32_t y = 0; y < dh; y++) {
+				uint32_t y0 = y * 2, y1 = (y0 + 1 < sh) ? y0 + 1 : y0;
+				const uint8_t * r0 = sp + (size_t)y0 * spitch;
+				const uint8_t * r1 = sp + (size_t)y1 * spitch;
+				uint8_t * dst = dp + (size_t)y * dpitch;
+				for (uint32_t x = 0; x < dw; x++) {
+					uint32_t x0 = x * 2, x1 = (x0 + 1 < sw) ? x0 + 1 : x0;
+					dst[x] = (uint8_t)((r0[x0] + r0[x1] + r1[x0] + r1[x1] + 2u) >> 2);
+				}
+			}
+		} else {
+			for (uint32_t y = 0; y < dh; y++) {
+				uint32_t sy = (y * 2 < sh) ? y * 2 : sh - 1;
+				const uint8_t * sr = sp + (size_t)sy * spitch;
+				uint8_t * dr = dp + (size_t)y * dpitch;
+				for (uint32_t x = 0; x < dw; x++) {
+					uint32_t sx = (x * 2 < sw) ? x * 2 : sw - 1;
+					memcpy(dr + (size_t)x * st->bpp, sr + (size_t)sx * st->bpp, st->bpp);
+				}
+			}
+		}
+	}
 }
 
 /* ---- the render pipeline state ---- */
@@ -1216,6 +1356,8 @@ struct renc {
 	id label;
 	id target;                              /* retained */
 	id xtarget[8];                          /* retained: colour targets 1.. */
+	id depthTarget;                         /* retained: depth attachment texture */
+	uint32_t depthTest, depthWrite, depthFunc;
 	id pipeline;                            /* retained */
 	id vbuf[LAV5_MAX_BUFFERS];
 	uint64_t voff[LAV5_MAX_BUFFERS];
@@ -1238,6 +1380,8 @@ cbRenderEncoder(id self, __unused SEL _cmd, id passdesc)
 	id atts = msg0(passdesc, "colorAttachments");
 	id att = msgAt(atts, "objectAtIndexedSubscript:", 0);
 	id tex = msg0(att, "texture");
+	id datt = msg0(passdesc, "depthAttachment");
+	id dtex = msg0(datt, "texture");
 	id e;
 	struct renc * re;
 	struct texstate * ts;
@@ -1245,9 +1389,6 @@ cbRenderEncoder(id self, __unused SEL _cmd, id passdesc)
 	if (tex == nil || object_getClass(tex) != gTextureClass) {
 		lavlog("renderCommandEncoder: colour attachment 0 is not a texture of this driver (drawables come with M5.5)");
 		return nil;
-	}
-	if (msg0(msg0(passdesc, "depthAttachment"), "texture") != nil || msg0(msg0(passdesc, "stencilAttachment"), "texture") != nil) {
-		lavlog("renderCommandEncoder: depth and stencil attachments are not served (ignored)");
 	}
 	e = makeObject(gRenderClass, sizeof(struct renc));
 	if (e == nil) {
@@ -1257,7 +1398,25 @@ cbRenderEncoder(id self, __unused SEL _cmd, id passdesc)
 	memset(re, 0, sizeof(*re));
 	re->commandBuffer = [self retain];
 	re->target = [tex retain];
+	re->depthFunc = 7u; /* MTLCompareFunctionAlways */
 	ts = STATE(tex, struct texstate);
+	if (dtex != nil) {
+		if (object_getClass(dtex) == gTextureClass && STATE(dtex, struct texstate)->width == ts->width &&
+		    STATE(dtex, struct texstate)->height == ts->height &&
+		    a5xxDepthFmtFromMetal(STATE(dtex, struct texstate)->format) != 0) {
+			re->depthTarget = [dtex retain];
+			if (msgU(datt, "loadAction") == 2) {
+				struct op * dop = cbAddOp(STATE(self, struct cbstate));
+				double cd = ((double (*)(id, SEL))objc_msgSend)(datt, sel_registerName("clearDepth"));
+
+				dop->kind = OP_CLEAR;
+				dop->dst = [dtex retain];
+				dop->clear[0] = cd;
+			}
+		} else {
+			lavlog("renderCommandEncoder: depth attachment incompatible (ignored)");
+		}
+	}
 	for (uint64_t i = 1; i < 8; i++) {
 		id a = msgAt(atts, "objectAtIndexedSubscript:", i), t = msg0(a, "texture");
 
@@ -1324,6 +1483,7 @@ rencDealloc(id self, __unused SEL _cmd)
 	for (int i = 0; i < 8; i++) {
 		[re->xtarget[i] release];
 	}
+	[re->depthTarget release];
 	[re->pipeline release];
 	[re->target release];
 	[re->commandBuffer release];
@@ -1549,6 +1709,69 @@ deviceNewSampler(__unused id self, __unused SEL _cmd, id desc)
 static id sampLabel(__unused id self, __unused SEL _cmd) { return nil; }
 static void sampSetLabel(__unused id self, __unused SEL _cmd, __unused id label) { }
 
+/* ---- depth/stencil states ---- */
+
+struct dss_state {
+	id label;
+	uint32_t compareFunc;
+	BOOL writeEnabled;
+};
+
+static id
+deviceNewDepthStencil(__unused id self, __unused SEL _cmd, id desc)
+{
+	id o = makeObject(gDepthStencilClass, sizeof(struct dss_state));
+	struct dss_state * ds;
+	uint64_t fn;
+	id lbl;
+
+	if (o == nil) {
+		return nil;
+	}
+	ds = STATE(o, struct dss_state);
+	memset(ds, 0, sizeof(*ds));
+	fn = msgU(desc, "depthCompareFunction");
+	ds->compareFunc = fn <= 7u ? (uint32_t)fn : 7u;
+	ds->writeEnabled = (msgU(desc, "isDepthWriteEnabled") & 0xff) != 0;
+	lbl = msg0(desc, "label");
+	if (lbl != nil) {
+		ds->label = [lbl copy];
+	}
+	return o;
+}
+
+static id dssLabel(id self, __unused SEL _cmd) { return STATE(self, struct dss_state)->label; }
+
+static void
+dssDealloc(id self, __unused SEL _cmd)
+{
+	struct dss_state * ds = STATE(self, struct dss_state);
+	struct objc_super sup = { self, class_getSuperclass(gDepthStencilClass) };
+
+	[ds->label release];
+	((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, sel_registerName("dealloc"));
+}
+
+static void
+rencSetDepthStencil(id self, __unused SEL _cmd, id dss)
+{
+	struct renc * re = STATE(self, struct renc);
+
+	if (dss == nil || object_getClass(dss) != gDepthStencilClass) {
+		re->depthTest = 0;
+		re->depthWrite = 0;
+		re->depthFunc = 7u;
+		return;
+	}
+	{
+		struct dss_state * ds = STATE(dss, struct dss_state);
+
+		re->depthFunc = ds->compareFunc;
+		re->depthWrite = ds->writeEnabled ? 1u : 0u;
+		re->depthTest = (ds->compareFunc != 7u || ds->writeEnabled) ? 1u : 0u;
+	}
+}
+
 static void
 rencSetCull(id self, __unused SEL _cmd, uint64_t mode)
 {
@@ -1564,16 +1787,6 @@ rencSetWinding(id self, __unused SEL _cmd, uint64_t w)
 static void
 rencIgnore(__unused id self, __unused SEL _cmd, __unused uint64_t a)
 {
-}
-
-static void
-rencIgnoreObj(__unused id self, __unused SEL _cmd, __unused id a)
-{
-	static int once;
-
-	if (!once++) {
-		lavlog("a render state object (depth/stencil, ...) is not served yet; ignored");
-	}
 }
 
 static void
@@ -1595,6 +1808,10 @@ rencAddDraw(id self, uint64_t type, uint64_t first, uint64_t count, uint64_t ins
 	op->draw = d;
 	d->pipeline = [re->pipeline retain];
 	d->target = [re->target retain];
+	d->depthTarget = [re->depthTarget retain];
+	d->depthTest = re->depthTest;
+	d->depthWrite = re->depthWrite;
+	d->depthFunc = re->depthFunc;
 	for (int i = 1; i < 8; i++) {
 		d->xtarget[i] = [re->xtarget[i] retain];
 	}
@@ -1768,7 +1985,7 @@ runClear(struct op * op)
 		locked = YES;
 	}
 	if (t->bpp == 1) {
-		uint8_t v = (uint8_t)(t->format == PF_A8 ? a : r);
+		uint8_t v = (uint8_t)(t->format == PF_STENCIL8 ? (uint32_t)op->clear[0] : (t->format == PF_A8 ? a : r));
 
 		for (uint32_t y = 0; y < t->height; y++) {
 			memset(cpuBase + (size_t)y * rowPitch, v, t->width);
@@ -1778,7 +1995,7 @@ runClear(struct op * op)
 
 		if (t->format == PF_RG8) {
 			px = (uint16_t)(r | (g << 8));
-		} else if (t->format == PF_R16 || t->format == PF_R16_UNORM) {
+		} else if (t->format == PF_R16 || t->format == PF_R16_UNORM || t->format == PF_D16_UNORM) {
 			double v = op->clear[0];
 			px = (uint16_t)(v <= 0 ? 0 : v >= 1 ? 65535 : (uint32_t)(v * 65535.0 + 0.5));
 		} else if (t->format == PF_R16F) {
@@ -1799,9 +2016,13 @@ runClear(struct op * op)
 		uint32_t px;
 		size_t rowBytes = (size_t)t->width * 4;
 
-		if (t->format == PF_R32F) {
+		if (t->format == PF_R32F || t->format == PF_D32F || t->format == PF_D32F_S8) {
 			float f = (float)op->clear[0];
 			memcpy(&px, &f, 4);
+		} else if (t->format == PF_D24_S8) {
+			double v = op->clear[0];
+			uint32_t d24 = v <= 0 ? 0u : v >= 1 ? 0xffffffu : (uint32_t)(v * 16777215.0 + 0.5);
+			px = d24 & 0xffffffu;
 		} else if (t->format == PF_R32_UINT) {
 			px = (uint32_t)op->clear[0];
 		} else if (t->format == PF_RG16_UNORM) {
@@ -2207,6 +2428,7 @@ struct draw_batch {
 	uint64_t written_rt[DRAW_BATCH_MAX_RT];
 	uint32_t nwritten;
 	uint64_t last_rt_gpu;
+	uint64_t last_depth_gpu;
 	uint32_t last_rt_w, last_rt_h, last_rt_pitch, last_rt_fmt, last_nrt;
 	uint64_t last_vs_code, last_fs_code;
 	float last_vp[6];
@@ -2224,6 +2446,7 @@ drawBatchReset(struct draw_batch * b)
 	b->draws = 0;
 	b->nwritten = 0;
 	b->last_rt_gpu = 0;
+	b->last_depth_gpu = 0;
 	b->last_nrt = 0;
 	b->last_vs_code = 0;
 	b->last_fs_code = 0;
@@ -2368,7 +2591,7 @@ drawBatchTryClear(struct op * op)
 	}
 	t = STATE(op->dst, struct texstate);
 	if (t->b.gpu == 0 || (t->b.gpu & 63u) != 0 || (t->pitch & 63u) != 0 ||
-	    t->width == 0 || t->height == 0 || t->format == PF_R32_UINT) {
+	    t->width == 0 || t->height == 0 || t->format == PF_R32_UINT || mtlFmtIsDepthStencil(t->format)) {
 		return NO;
 	}
 	fmt = lavFmtFromMetal(t->format, NULL);
@@ -2451,7 +2674,7 @@ retry:;
 	need_barrier = (b->len > 0 && drawBatchHasWrittenRT(b, r->rt_gpu));
 	{
 		BOOL same_rt = (b->len > 0 && !need_barrier && b->last_nrt == 1 &&
-		    r->rt_gpu == b->last_rt_gpu && r->rt_width == b->last_rt_w &&
+		    r->rt_gpu == b->last_rt_gpu && b->last_depth_gpu == 0 && r->rt_width == b->last_rt_w &&
 		    r->rt_height == b->last_rt_h && r->rt_pitch == b->last_rt_pitch &&
 		    r->rt_format == b->last_rt_fmt);
 		BOOL same_vp = (b->len > 0 && !need_barrier && b->last_vp_valid &&
@@ -2481,6 +2704,7 @@ retry:;
 	b->draws++;
 	b->total_draws++;
 	b->last_rt_gpu = r->rt_gpu;
+	b->last_depth_gpu = 0;
 	b->last_rt_w = r->rt_width;
 	b->last_rt_h = r->rt_height;
 	b->last_rt_pitch = r->rt_pitch;
@@ -2624,6 +2848,19 @@ retry:;
 		}
 	}
 	r->rt[0] = (struct lav5_rt){ r->rt_gpu, r->rt_pitch, r->rt_format, 1 };
+	if (d->depthTarget != nil) {
+		struct texstate * dt = STATE(d->depthTarget, struct texstate);
+		uint32_t dfmt = a5xxDepthFmtFromMetal(dt->format);
+
+		if (dfmt != 0 && dt->b.gpu != 0) {
+			r->depth_gpu = dt->b.gpu;
+			r->depth_pitch = dt->pitch;
+			r->depth_format = dfmt;
+			r->depth_test = d->depthTest;
+			r->depth_write = d->depthWrite;
+			r->depth_func = d->depthFunc;
+		}
+	}
 	memcpy(r->blend_color, d->blend_color, sizeof(r->blend_color));
 	need_barrier = (b->len > 0 && r->fs->fb_read != 0);
 	for (int i = 0; i < 16; i++) {
@@ -2667,9 +2904,9 @@ retry:;
 	r->hole_gpu = gStream.gpu + 0x9000u;
 	{
 		BOOL same_rt = (b->len > 0 && !need_barrier && r->nrt == 1 && b->last_nrt == 1 &&
-		    r->rt_gpu == b->last_rt_gpu && r->rt_width == b->last_rt_w &&
-		    r->rt_height == b->last_rt_h && r->rt_pitch == b->last_rt_pitch &&
-		    r->rt_format == b->last_rt_fmt);
+		    r->rt_gpu == b->last_rt_gpu && r->depth_gpu == b->last_depth_gpu &&
+		    r->rt_width == b->last_rt_w && r->rt_height == b->last_rt_h &&
+		    r->rt_pitch == b->last_rt_pitch && r->rt_format == b->last_rt_fmt);
 		BOOL same_vp = (b->len > 0 && !need_barrier && b->last_vp_valid &&
 		    memcmp(r->viewport, b->last_vp, sizeof(b->last_vp)) == 0);
 		BOOL same_prog = (same_rt && r->vs_code == b->last_vs_code && r->fs_code == b->last_fs_code);
@@ -2696,6 +2933,7 @@ retry:;
 	b->draws++;
 	b->total_draws++;
 	b->last_rt_gpu = r->rt_gpu;
+	b->last_depth_gpu = r->depth_gpu;
 	b->last_rt_w = r->rt_width;
 	b->last_rt_h = r->rt_height;
 	b->last_rt_pitch = r->rt_pitch;
@@ -2709,6 +2947,9 @@ retry:;
 		if (r->rt[i].valid) {
 			drawBatchMarkRT(b, r->rt[i].gpu);
 		}
+	}
+	if (r->depth_gpu != 0) {
+		drawBatchMarkRT(b, r->depth_gpu);
 	}
 	return YES;
 }

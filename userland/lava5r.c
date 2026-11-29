@@ -465,13 +465,23 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 		set(s, REG_A5XX_RB_CCU_CNTL, 0x10000000);
 		set(s, REG_A5XX_RB_CNTL, A5XX_RB_CNTL_WIDTH(0) | A5XX_RB_CNTL_HEIGHT(0) | A5XX_RB_CNTL_BYPASS);
 	} else if (r->batch_flags & LAV5_BATCH_FB_BARRIER) {
-		/* Flush previous draws' colour writes from CCU to memory and invalidate texture caches for fbRead/RTT sampling. */
+		/* Flush previous draws' colour & depth writes from CCU to memory and invalidate texture caches for fbRead/RTT sampling. */
 		wfi(s);
 		pkt7(s, CP_EVENT_WRITE, 4);
 		out(s, PC_CCU_FLUSH_COLOR_TS);
 		out(s, (uint32_t)r->flush_gpu);
 		out(s, (uint32_t)(r->flush_gpu >> 32));
 		out(s, 0xc0c0c0c1);
+		pkt7(s, CP_EVENT_WRITE, 4);
+		out(s, PC_CCU_FLUSH_DEPTH_TS);
+		out(s, (uint32_t)(r->flush_gpu + 8));
+		out(s, (uint32_t)((r->flush_gpu + 8) >> 32));
+		out(s, 0xd0d0d0d1);
+		wfi(s);
+		pkt7(s, CP_EVENT_WRITE, 1);
+		out(s, PC_CCU_INVALIDATE_DEPTH);
+		pkt7(s, CP_EVENT_WRITE, 1);
+		out(s, PC_CCU_INVALIDATE_COLOR);
 		wfi(s);
 		pkt4(s, REG_A5XX_UCHE_CACHE_INVALIDATE_MIN_LO, 5);
 		out(s, 0); out(s, 0); out(s, 0); out(s, 0); out(s, 0x12);
@@ -490,18 +500,27 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 		pkt4(s, REG_A5XX_RB_RESOLVE_CNTL_1, 2);
 		out(s, A5XX_RB_RESOLVE_CNTL_1_X(0) | A5XX_RB_RESOLVE_CNTL_1_Y(0));
 		out(s, A5XX_RB_RESOLVE_CNTL_2_X(r->rt_width - 1) | A5XX_RB_RESOLVE_CNTL_2_Y(r->rt_height - 1));
+
+		/* emit_zs: configure hardware depth buffer (or DEPTH5_NONE when unbound) */
+		enum a5xx_depth_format dfmt = (r->depth_gpu != 0 && r->depth_format != 0)
+		    ? (enum a5xx_depth_format)r->depth_format : DEPTH5_NONE;
+		pkt4(s, REG_A5XX_RB_DEPTH_BUFFER_INFO, 5);
+		out(s, A5XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(dfmt));
+		if (dfmt != DEPTH5_NONE) {
+			out(s, (uint32_t)r->depth_gpu);
+			out(s, (uint32_t)(r->depth_gpu >> 32));
+			out(s, A5XX_RB_DEPTH_BUFFER_PITCH(r->depth_pitch));
+			out(s, 0);
+		} else {
+			out(s, 0); out(s, 0); out(s, 0); out(s, 0);
+		}
+		set(s, REG_A5XX_GRAS_SU_DEPTH_BUFFER_INFO, A5XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(dfmt));
 	}
 	if (!(r->batch_flags & LAV5_BATCH_NO_PROLOGUE)) {
 		set(s, REG_A5XX_RB_WINDOW_OFFSET, A5XX_RB_WINDOW_OFFSET_X(0) | A5XX_RB_WINDOW_OFFSET_Y(0));
 		set(s, REG_A5XX_VPC_SO_OVERRIDE, 0);
 		pkt7(s, CP_SET_VISIBILITY_OVERRIDE, 1);
 		out(s, 0x1);
-
-		/* emit_zs with no depth buffer */
-		pkt4(s, REG_A5XX_RB_DEPTH_BUFFER_INFO, 5);
-		out(s, A5XX_RB_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH5_NONE));
-		out(s, 0); out(s, 0); out(s, 0); out(s, 0);
-		set(s, REG_A5XX_GRAS_SU_DEPTH_BUFFER_INFO, A5XX_GRAS_SU_DEPTH_BUFFER_INFO_DEPTH_FORMAT(DEPTH5_NONE));
 		zeros(s, REG_A5XX_RB_DEPTH_FLAG_BUFFER_BASE_LO, 3);
 		set(s, REG_A5XX_RB_STENCIL_INFO, 0);
 	}
@@ -607,9 +626,7 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 		set(s, REG_A5XX_RB_ALPHA_CONTROL, 0);
 		set(s, REG_A5XX_RB_STENCIL_CONTROL, 0);
 		set(s, REG_A5XX_GRAS_LRZ_CNTL, 0);
-		pkt4(s, REG_A5XX_RB_STENCILREFMASK, 2);
-		out(s, 0); out(s, 0);
-		set(s, REG_A5XX_RB_DEPTH_CNTL, 0);
+		set(s, REG_A5XX_RB_STENCILREFMASK, 0);
 		set(s, REG_A5XX_RB_DEPTH_PLANE_CNTL, 0);
 		set(s, REG_A5XX_GRAS_SU_DEPTH_PLANE_CNTL, 0);
 		zeros(s, REG_A5XX_GRAS_SU_POLY_OFFSET_SCALE, 3);
@@ -624,6 +641,18 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 		set(s, REG_A5XX_PC_RESTART_INDEX, 0xffffffff);
 		set(s, REG_A5XX_RB_RENDER_CNTL, 0x8);
 		set(s, REG_A5XX_GRAS_SC_CNTL, 0x8);
+	}
+	/* Depth test/write control (per-draw so MTLDepthStencilState switches work inside a batch) */
+	{
+		uint32_t dcntl = 0;
+		if (r->depth_gpu != 0 && r->depth_format != 0 && (r->depth_test || r->depth_write)) {
+			enum adreno_compare_func fn = (enum adreno_compare_func)(r->depth_func & 7u);
+			dcntl = COND(r->depth_test, A5XX_RB_DEPTH_CNTL_Z_TEST_ENABLE) |
+			    COND(r->depth_write, A5XX_RB_DEPTH_CNTL_Z_WRITE_ENABLE) |
+			    COND(r->depth_test && fn != FUNC_ALWAYS && fn != FUNC_NEVER, A5XX_RB_DEPTH_CNTL_Z_READ_ENABLE) |
+			    A5XX_RB_DEPTH_CNTL_ZFUNC(fn);
+		}
+		set(s, REG_A5XX_RB_DEPTH_CNTL, dcntl);
 	}
 
 	/* ---- fd5_emit_state ---- */
@@ -1027,6 +1056,12 @@ lav5_build_render(uint32_t * words, size_t cap, const struct lav5_render * r, co
 					case LAV5_FMT_BGR10A2:
 						tfmt = TFMT5_10_10_10_2_UNORM;
 						sx = A5XX_TEX_Z; sz = A5XX_TEX_X; break;
+					case LAV5_FMT_D16:
+						tfmt = TFMT5_16_UNORM;
+						sx = A5XX_TEX_X; sy = A5XX_TEX_X; sz = A5XX_TEX_X; sw = A5XX_TEX_ONE; break;
+					case LAV5_FMT_D32F:
+						tfmt = TFMT5_32_FLOAT;
+						sx = A5XX_TEX_X; sy = A5XX_TEX_X; sz = A5XX_TEX_X; sw = A5XX_TEX_ONE; break;
 					default:
 						break;
 					}
@@ -1146,6 +1181,11 @@ lav5_emit_render_epilogue(uint32_t * words, size_t cap, uint64_t flush_gpu)
 	out(s, (uint32_t)flush_gpu);
 	out(s, (uint32_t)(flush_gpu >> 32));
 	out(s, 0xc0c0c0c0);
+	pkt7(s, CP_EVENT_WRITE, 4);
+	out(s, PC_CCU_FLUSH_DEPTH_TS);
+	out(s, (uint32_t)(flush_gpu + 8));
+	out(s, (uint32_t)((flush_gpu + 8) >> 32));
+	out(s, 0xd0d0d0d0);
 	wfi(s);
 	pkt7(s, CP_EVENT_WRITE, 1);
 	out(s, CACHE_FLUSH);
