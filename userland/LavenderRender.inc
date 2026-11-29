@@ -2443,7 +2443,8 @@ retry:;
 	r->scissor[3] = t->height;
 	r->cull = 0;
 	r->front_cw = 0;
-	r->blend.enabled = 0;
+	r->blend.enable = 0;
+	r->blend.writemask = 0xf;
 	r->flush_gpu = gStream.gpu + SCRATCH_OFFSET + 64;
 	r->hole_gpu = gStream.gpu + 0x9000u;
 
