@@ -72,17 +72,26 @@ verified (on the device unless noted).
 - 2D solid fill: parked, no variant wrote anything
 - [ ] Depth (optional; only if CoreAnimation needs it)
 
-**M5 - The Metal device** (in progress)
+**M5 - The Metal device** (done 2026-11-28)
 
 - ~~M5.0: the GPU as an IOKit service, `LavenderGPU`, with a user client (info, buffer new/free mapped into the client, submit of PM4 words, submit by reference). Verified on the device from the kernel (selftest) and from a userland program: the GPU writes into a mapped buffer and the program reads it back (patch 0319 in the port)~~
 - ~~M5.1: a device that exists: the `LavenderMetal` bundle, and `MTLCreateSystemDefaultDevice()` returns it on the phone (the plug-in properties are put on `IOAcceleratorES` on demand by the service)~~
 - ~~M5.2: buffers, command queue, command buffer and blit encoder (fill by the command processor, copy by the 2D core) through Metal's own objects, verified byte by byte on the phone~~
-- [ ] M5.2b: textures and samplers (next to compute)
-- [ ] M5.3: libraries and the shader compiler (AIR to A5xx), compute encoder
-- [ ] M5.4: render pipeline and render encoder: a triangle through Metal
-- [x] M5.5: CAMetalLayer drawable over an IOSurface, presented (checked in a process; the compositor is M5.6)
-- [ ] M5.6: CoreAnimation over Metal (PosterBoard preview, Astronomy wallpaper)
-- [ ] Idle lock screen costs a fraction of today's `backboardd` CPU (now ~150-170 % of 400 %, ~13 fps)
+- ~~M5.2b: textures and samplers (fragment sampling, linear/nearest, inline `constexpr` samplers, `newTextureViewWithPixelFormat:`, Wide-Color `RGB10A2`/`RG16F`)~~
+- ~~M5.3: libraries and the shader compiler (AIR -> NIR -> ir3 for Adreno 512), compute encoder, on-disk pipeline cache~~
+- ~~M5.4: render pipeline and render encoder (sysmem bypass, SSBO in VS, MRT, blending, point size, private memory, uber-shader UBO specialization)~~
+- ~~M5.5: `CAMetalLayer` drawable over `IOSurface`, zero-copy contiguous scanout pool (`kLavSurfaceInfo`/`kLavSurfaceSync`)~~
+- ~~M5.6: live CoreAnimation (`backboardd`) compositing on Adreno 512 — live blur, crisp `A8` text, all 32 stock apps~~
+
+**M6 - Performance, Display & Completeness** (in progress — `v16`)
+
+- ~~Multi-draw PM4 batching (up to 8192 dwords / 32 KB per submit), RT/viewport/program state dedup, selective `WFI` on state switches (`v14`–`v15`)~~
+- ~~Zero-copy `IOSurface` rendering + 4-core NEON `stnp` `runClear` & `runCopyTex` (`v12`, `v16`)~~
+- ~~SDM660 MDP5 triple-buffered Write-Combine hardware page-flip (`sweetmdp=2`, zero tearing, zero flicker) + A512 VBIF QoS (`lavvbif=1`)~~
+- [ ] Higher GPU clocks (`370 / 465 / 588 MHz` verification) & SDM660 Gold CPU boost (`1.11 → 2.21 GHz`)
+- [ ] Async / non-blocking GPU submits (pipeline frame N+1 encoding while GPU renders frame N)
+- [ ] Hardware depth/stencil, mipmaps, and 3D wallpapers (Astronomy)
+- [ ] GMEM tile-based rendering (replace `BYPASS` sysmem mode for peak fill-rate)
 
 ## Related repositories
 

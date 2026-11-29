@@ -257,3 +257,17 @@ lavqc_test on QuartzCore's default.metallib: 78 drawn, 0 failed (was 70/8), 83 w
 The 83 "no pipeline" are lavqc_test pairing every vertex function with every fragment function: in each the fragment stage reads a varying slot (32, 33 or 34) the vertex stage never writes, which Metal rejects as well, so they are invalid pairs, not a gap (CoreAnimation only builds valid pairs, as lavca_test shows).
 Open for backboardd: clip distance, per-fiber guess for private memory, then enabling the device for
 backboardd behind a boot-arg with the CPU compositor fallback and measuring CPU/fps at the lock screen.
+
+## M6 - Live `backboardd` Compositing, Zero-Copy Scanout & Performance (2026-11-28 – 2026-11-29)
+
+- **v11 (`8e4ef19`)**: Fixed invisible text (`LAV5_FMT_A8` → `TFMT5_8_UNORM` swizzled `(0,0,0,X)`, inline `constexpr` samplers) and `refreshLiveResources()`. Hardware verified on `lavender`: crisp text & live blur in `backboardd`.
+- **XNU `0325` + `v12` (`522375f`)**: Early `5 × 12 MB` contiguous WB scanout pool in `SweetSurface.cpp`, `kLavSurfaceInfo`/`kLavSurfaceSync` real `dc cvac`/`dc civac` cache ops in `LavenderGPU.cpp`, zero-copy `IOSurface` rendering, kernel-safe ARM64 `prfm`+`stnp` panel copy, fixed 60 Hz VSync drift, `370`/`465 MHz` GPU PLL0 entries.
+- **`v13` (`ba46e96`)**: Cherry-picked `newDefaultLibrary`/`newDefaultLibraryWithBundle:`, Mesa AIR texture/sampler array slot `memcpy` fix, and `-O2` Mesa build flags. Verified with all 32 stock iOS apps.
+- **XNU `0326`–`0328` + `v14`–`v16`**:
+  - 64 KB GPU ringbuffer & 8192-dword (32 KB) PM4 submits with runtime kernel probe.
+  - Multi-draw PM4 state deduplication (`SAME_RT`, `SAME_VP`, `SAME_PROG`) with selective `WFI` only on RT/viewport/shader switches (`v15` fixed `v14` mid-triangle corruption).
+  - Implemented `newTextureViewWithPixelFormat:` / range variant, Wide-Color formats (`RGB10A2`, `BGR10A2`, `RG16F`, `RG16Unorm`, `R16Unorm`, `R32Uint`), and 0-byte `newBufferWithLength:0`.
+  - 4-core parallel NEON `stnp` `runClear` & `runCopyTex` (`v16`).
+  - SDM660 MDSS MDP5 hardware page-flip (`sweetmdp=2`) with triple-buffered Write-Combine `fFlip[3]` and `CTL_FLUSH` live tracking (eliminated horizontal tearing, flicker, and double-buffer swipe jumps).
+  - Low-latency tiered GPU fence wait (`500 µs` spin + `200 µs` fine sleep), A512 VBIF QoS (`lavvbif=1`), and `588 MHz` PLL0 option.
+- **Next GPU goals**: verify `370/465 MHz` GPU clocks + SDM660 CPU scaling (`1.11 → 2.21 GHz`) + eMMC HS200/HS400; then async/non-blocking GPU submits, hardware depth/stencil + mipmaps (for 3D/Astronomy wallpapers), and GMEM tile-based rendering.
