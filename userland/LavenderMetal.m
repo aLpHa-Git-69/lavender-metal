@@ -2311,6 +2311,7 @@ static BOOL runCopyTex(struct op * op);
 static void drawBatchBeginCB(void);
 static BOOL drawBatchFlush(void);
 static BOOL drawBatchAdd(struct op * op);
+static BOOL drawBatchTryClear(struct op * op);
 static void drawBatchStats(uint32_t * draws, uint32_t * submits);
 
 static uint64_t
@@ -2344,6 +2345,9 @@ cbCommit(id self, __unused SEL _cmd)
 	for (size_t i = 0; i < st->nops && ok; i++) {
 		if (st->ops[i].kind == OP_DRAW) {
 			ok = drawBatchAdd(&st->ops[i]);
+			continue;
+		}
+		if (st->ops[i].kind == OP_CLEAR && drawBatchTryClear(&st->ops[i])) {
 			continue;
 		}
 		ok = drawBatchFlush();

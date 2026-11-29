@@ -2300,6 +2300,199 @@ drawBatchMarkRT(struct draw_batch * b, uint64_t gpu)
 	}
 }
 
+#include "lav_clear_lib.h"
+
+static struct {
+	int state;                              /* 0: uninit, 1: ready, -1: failed */
+	struct lav5_stage vs, fs;
+	struct lav5_link link;
+	struct lbuf vcode, fcode;
+} gClearProg;
+
+static BOOL
+ensureClearProgLocked(void)
+{
+	struct lavcc_lib * lib;
+	char why[256] = "";
+	int ok;
+
+	if (gClearProg.state != 0) {
+		return gClearProg.state > 0;
+	}
+	pthread_mutex_lock(&gCCLock);
+	lib = lavcc_open(gLavClearMetallib, sizeof(gLavClearMetallib), why, sizeof(why));
+	if (lib == NULL) {
+		pthread_mutex_unlock(&gCCLock);
+		lavlog("GPU clear shader open failed: %s", why);
+		gClearProg.state = -1;
+		return NO;
+	}
+	ok = lavcc_compile_program(lib, "ssbo_vs", NULL, 0, lib, "tri_fs", NULL, 0,
+	    &gClearProg.vs, &gClearProg.fs, &gClearProg.link, why, sizeof(why));
+	lavcc_close(lib);
+	pthread_mutex_unlock(&gCCLock);
+	if (!ok) {
+		lavlog("GPU clear shader compile failed: %s", why);
+		gClearProg.state = -1;
+		return NO;
+	}
+	if (!codeBufLocked(&gClearProg.vcode, &gClearProg.vs.k) ||
+	    !codeBufLocked(&gClearProg.fcode, &gClearProg.fs.k)) {
+		if (gClearProg.vcode.handle != 0) lavBufFree(&gClearProg.vcode);
+		if (gClearProg.fcode.handle != 0) lavBufFree(&gClearProg.fcode);
+		lavcc_stage_free(&gClearProg.vs);
+		lavcc_stage_free(&gClearProg.fs);
+		gClearProg.state = -1;
+		return NO;
+	}
+	gClearProg.state = 1;
+	lavlog("GPU hardware clear ready (ssbo_vs %u + tri_fs %u words)",
+	    gClearProg.vs.k.nwords, gClearProg.fs.k.nwords);
+	return YES;
+}
+
+static BOOL
+drawBatchTryClear(struct op * op)
+{
+	struct draw_batch * b = &gDrawBatch;
+	struct texstate * t;
+	struct lav5_render * r = &b->r;
+	uint32_t fmt;
+	size_t voff, n, saved_boff;
+	const char * why = NULL;
+	BOOL need_barrier;
+	float verts[6][4];
+
+	if (op->dst == nil) {
+		return NO;
+	}
+	t = STATE(op->dst, struct texstate);
+	if (t->b.gpu == 0 || (t->b.gpu & 63u) != 0 || (t->pitch & 63u) != 0 ||
+	    t->width == 0 || t->height == 0 || t->format == PF_R32_UINT) {
+		return NO;
+	}
+	fmt = lavFmtFromMetal(t->format, NULL);
+	if (fmt == 0xffu) {
+		return NO;
+	}
+	if (!ensureClearProgLocked()) {
+		return NO;
+	}
+	if (gBytes.handle == 0 && !lavBufNew(262144, &gBytes)) {
+		return NO;
+	}
+	if (b->len > 0 && (b->boff + 256u > gBytes.len || b->len + 400u + DRAW_BATCH_RESERVE_EPILOGUE > gMaxSubmitWords)) {
+		if (!drawBatchFlushImpl(b)) {
+			return NO;
+		}
+	}
+retry:;
+	saved_boff = b->boff;
+	voff = (b->boff + 63u) & ~(size_t)63u;
+	if (voff + sizeof(verts) > gBytes.len) {
+		if (b->len > 0) {
+			b->boff = saved_boff;
+			if (!drawBatchFlushImpl(b)) {
+				return NO;
+			}
+			goto retry;
+		}
+		return NO;
+	}
+	verts[0][0] = -1.0f; verts[0][1] = -1.0f; verts[0][2] = 0.0f; verts[0][3] = 0.0f;
+	verts[1][0] =  3.0f; verts[1][1] = -1.0f; verts[1][2] = 0.0f; verts[1][3] = 0.0f;
+	verts[2][0] = -1.0f; verts[2][1] =  3.0f; verts[2][2] = 0.0f; verts[2][3] = 0.0f;
+	for (int k = 3; k < 6; k++) {
+		verts[k][0] = (float)op->clear[0];
+		verts[k][1] = (float)op->clear[1];
+		verts[k][2] = (float)op->clear[2];
+		verts[k][3] = (float)op->clear[3];
+	}
+	memcpy((uint8_t *)gBytes.cpu + voff, verts, sizeof(verts));
+	b->boff = voff + sizeof(verts);
+
+	memset(r, 0, sizeof(*r));
+	r->vs = &gClearProg.vs;
+	r->fs = &gClearProg.fs;
+	r->link = &gClearProg.link;
+	r->vs_code = gClearProg.vcode.gpu;
+	r->fs_code = gClearProg.fcode.gpu;
+	r->vs_buf[0].gpu = gBytes.gpu + voff;
+	r->vs_buf[0].cpu = (uint8_t *)gBytes.cpu + voff;
+	r->vs_buf[0].bytes = sizeof(verts);
+	r->rt_gpu = t->b.gpu;
+	r->rt_width = t->width;
+	r->rt_height = t->height;
+	r->rt_pitch = t->pitch;
+	r->rt_format = fmt;
+	r->nrt = 1;
+	r->rt[0] = (struct lav5_rt){ r->rt_gpu, r->rt_pitch, r->rt_format, 1 };
+	r->prim = 4;                            /* DI_PT_TRILIST */
+	r->first = 0;
+	r->count = 3;
+	r->instances = 1;
+	r->viewport[0] = 0.0f;
+	r->viewport[1] = 0.0f;
+	r->viewport[2] = (float)t->width;
+	r->viewport[3] = (float)t->height;
+	r->viewport[4] = 0.0f;
+	r->viewport[5] = 1.0f;
+	r->scissor[0] = 0;
+	r->scissor[1] = 0;
+	r->scissor[2] = t->width;
+	r->scissor[3] = t->height;
+	r->cull = 0;
+	r->front_cw = 0;
+	r->blend.enabled = 0;
+	r->flush_gpu = gStream.gpu + SCRATCH_OFFSET + 64;
+	r->hole_gpu = gStream.gpu + 0x9000u;
+
+	need_barrier = (b->len > 0 && drawBatchHasWrittenRT(b, r->rt_gpu));
+	{
+		BOOL same_rt = (b->len > 0 && !need_barrier && b->last_nrt == 1 &&
+		    r->rt_gpu == b->last_rt_gpu && r->rt_width == b->last_rt_w &&
+		    r->rt_height == b->last_rt_h && r->rt_pitch == b->last_rt_pitch &&
+		    r->rt_format == b->last_rt_fmt);
+		BOOL same_vp = (b->len > 0 && !need_barrier && b->last_vp_valid &&
+		    memcmp(r->viewport, b->last_vp, sizeof(b->last_vp)) == 0);
+		BOOL same_prog = (same_rt && r->vs_code == b->last_vs_code && r->fs_code == b->last_fs_code);
+
+		r->batch_flags = LAV5_BATCH_NO_EPILOGUE | (b->len > 0 ? LAV5_BATCH_NO_PROLOGUE : 0u) |
+		    (need_barrier ? LAV5_BATCH_FB_BARRIER : 0u) |
+		    (same_rt ? LAV5_BATCH_SAME_RT : 0u) |
+		    (same_vp ? LAV5_BATCH_SAME_VP : 0u) |
+		    (same_prog ? LAV5_BATCH_SAME_PROG : 0u);
+	}
+	n = lav5_build_render(b->words + b->len, gMaxSubmitWords - b->len - DRAW_BATCH_RESERVE_EPILOGUE, r, &why);
+	if (n == 0) {
+		if (b->len > 0) {
+			b->boff = saved_boff;
+			if (!drawBatchFlushImpl(b)) {
+				return NO;
+			}
+			goto retry;
+		}
+		b->boff = saved_boff;
+		lavlog("GPU clear refused (%ux%u fmt %u): %s", t->width, t->height, t->format, why ? why : "?");
+		return NO;
+	}
+	b->len += n;
+	b->draws++;
+	b->total_draws++;
+	b->last_rt_gpu = r->rt_gpu;
+	b->last_rt_w = r->rt_width;
+	b->last_rt_h = r->rt_height;
+	b->last_rt_pitch = r->rt_pitch;
+	b->last_rt_fmt = r->rt_format;
+	b->last_nrt = 1;
+	b->last_vs_code = r->vs_code;
+	b->last_fs_code = r->fs_code;
+	memcpy(b->last_vp, r->viewport, sizeof(b->last_vp));
+	b->last_vp_valid = YES;
+	drawBatchMarkRT(b, r->rt_gpu);
+	return YES;
+}
+
 static BOOL
 drawBatchAdd(struct op * op)
 {
@@ -2316,7 +2509,7 @@ drawBatchAdd(struct op * op)
 	if (d->count == 0 || d->instances == 0) {
 		return YES;
 	}
-	if (gBytes.handle == 0 && !lavBufNew(65536, &gBytes)) {
+	if (gBytes.handle == 0 && !lavBufNew(262144, &gBytes)) {
 		return NO;
 	}
 	/* Flush first if gBytes scratch is running low or PM4 batch buffer is nearly full. */
